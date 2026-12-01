@@ -12,15 +12,24 @@ import {
 const workSchema = new mongoose.Schema(
   {
     leadId: { type: mongoose.Schema.Types.ObjectId, ref: "Lead", index: true },
+    quotationId: { type: mongoose.Schema.Types.ObjectId, ref: "Quotation", index: true },
+    quotationNumber: { type: String, trim: true },
+    quotationVersion: { type: Number, min: 1 },
+    acceptedAmountPaise: { type: Number, min: 0 },
+    salesEmployeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", index: true },
     clientId: { type: mongoose.Schema.Types.ObjectId, ref: "Client", required: true, index: true },
     clientName: { type: String, required: true },
     employeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", index: true },
     projectId: { type: mongoose.Schema.Types.ObjectId, ref: "Project" },
+    teamDepartment: { type: String, trim: true, maxlength: 120 },
 
     title: { type: String, required: true, trim: true },
     description: { type: String, default: "" },
+    scope: { type: String, default: "", maxlength: 5000 },
+    deliverables: { type: String, default: "", maxlength: 5000 },
     service: { type: String, required: true },
     priority: { type: String, enum: PRIORITIES, default: "MEDIUM", index: true },
+    startDate: { type: Date },
     deadline: { type: Date, required: true },
     status: { type: String, enum: WORK_STATUSES, default: "UNASSIGNED", index: true },
     progress: { type: Number, default: 0, min: 0, max: 100 },
@@ -40,6 +49,10 @@ workSchema.plugin(codePlugin, { prefix: "WK", counter: "work" });
 
 workSchema.index({ title: "text", clientName: "text" });
 workSchema.index({ status: 1, updatedAt: -1 });
+workSchema.index(
+  { quotationId: 1, quotationVersion: 1 },
+  { unique: true, partialFilterExpression: { quotationId: { $type: "objectId" } } }
+);
 
 workSchema.methods.log = function log(label, actor, description) {
   this.activity.push({ label, actor, description, timestamp: new Date() });

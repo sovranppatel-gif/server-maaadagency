@@ -6,18 +6,32 @@ import { Employee } from "../models/Employee.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess, sendCreated } from "../utils/apiResponse.js";
-import { buildMeta, byIdOrCode, escapeRegex, getPagination, getSort } from "../utils/query.js";
+import { buildMeta, byIdOrCode, escapeRegex, getPagination, getSort, isObjectId } from "../utils/query.js";
 import { q } from "../middleware/validate.js";
+import { leadSchemas } from "../validators/index.js";
 import { normalisePhone, prettyPhone, avatarColorFor } from "../utils/format.js";
 import { recalcClientStats } from "../services/stats.service.js";
-import { notifyEmployee, notifyWork } from "../services/notification.service.js";
+import { notifyEmployee, notifyOnce, notifyWork } from "../services/notification.service.js";
 import { reassignActiveLeadVisits } from "./visit.controller.js";
 import { emitEvent } from "../config/socket.js";
 
 /** Translates dashboard filters into a Mongo query without widening employee access. */
 function buildFilter(query, user) {
   const filter = {};
-  const { search, status, priority, quality, source, service, employeeId } = query;
+  const {
+    search,
+    status,
+    priority,
+    quality,
+    source,
+    creationSource,
+    createdByEmployeeId,
+    createdByMe,
+    unassigned,
+    qualified,
+    service,
+    employeeId,
+  } = query;
 
   if (search) {
     const rx = new RegExp(escapeRegex(search), "i");
@@ -40,14 +54,29 @@ function buildFilter(query, user) {
     filter.quality = null;
   } else if (quality && quality !== "All") {
     filter.quality = quality;
+  } else if (qualified === "true") {
+    filter.quality = { $in: ["HOT", "WARM", "COLD", "TRY", "WASTE"] };
   }
   if (source && source !== "All") filter.source = source;
+  if (creationSource && creationSource !== "All") filter.creationSource = creationSource;
   if (service && service !== "All") filter.service = service;
+
   if (user?.role === "EMPLOYEE") {
     const assignedTo = user.employee?._id ?? user.employee;
     filter.assignedEmployeeId = assignedTo ?? { $in: [] };
-  } else if (employeeId && employeeId !== "All") {
-    filter.assignedEmployeeId = employeeId === "unassigned" ? null : employeeId;
+    if (createdByMe === "true") {
+      filter.createdByEmployeeId = assignedTo ?? { $in: [] };
+    }
+  } else {
+    if (unassigned === "true" || employeeId === "unassigned") {
+      filter.assignedEmployeeId = null;
+    } else if (employeeId && employeeId !== "All") {
+      filter.assignedEmployeeId = employeeId;
+    }
+    if (createdByEmployeeId && createdByEmployeeId !== "All") {
+      if (!isObjectId(createdByEmployeeId)) throw ApiError.badRequest("Invalid creator employee ID");
+      filter.createdByEmployeeId = createdByEmployeeId;
+    }
   }
   return filter;
 }
@@ -74,6 +103,11 @@ function leadResponseForUser(lead, user) {
     delete data.activity;
     delete data.attachments;
     delete data.importMetadata;
+    delete data.createdBy;
+    delete data.assignedBy;
+    if (Array.isArray(data.reassignmentHistory)) {
+      data.reassignmentHistory = data.reassignmentHistory.map(({ reassignedBy: _actor, ...entry }) => entry);
+    }
   }
   return data;
 }
@@ -86,10 +120,12 @@ export const listLeads = asyncHandler(async (req, res) => {
   const filter = buildFilter(query, req.user);
 
   const [items, total] = await Promise.all([
-    // Heavy sub-documents are excluded from list views: they are only needed
-    // on the detail screen, and skipping them keeps payloads small.
     Lead.find(filter)
-      .select(req.user.role === "EMPLOYEE" ? "-activity -attachments -qualityHistory -historicalFollowUps -importMetadata -budget -internalRemarks" : "-activity -attachments -qualityHistory -historicalFollowUps -importMetadata")
+      .select(
+        req.user.role === "EMPLOYEE"
+          ? "-activity -attachments -qualityHistory -historicalFollowUps -importMetadata -budget -internalRemarks -createdBy -assignedBy"
+          : "-activity -attachments -qualityHistory -historicalFollowUps -importMetadata"
+      )
       .sort(sort)
       .skip(skip)
       .limit(limit)
@@ -106,25 +142,36 @@ export const listLeads = asyncHandler(async (req, res) => {
 
 /** GET /api/leads/stats — counters for the Leads page header cards. */
 export const leadStats = asyncHandler(async (req, res) => {
+  const isEmployee = req.user?.role === "EMPLOYEE";
   const assignedTo = req.user?.employee?._id ?? req.user?.employee;
-  const filter =
-    req.user?.role === "EMPLOYEE"
-      ? { assignedEmployeeId: assignedTo ?? { $in: [] } }
-      : {};
-  const [grouped, qualityGrouped, total] = await Promise.all([
+  const filter = isEmployee
+    ? { assignedEmployeeId: assignedTo ?? { $in: [] } }
+    : {};
+  const [grouped, qualityGrouped, total, employeeCreated, unassigned, createdByMe] = await Promise.all([
     Lead.aggregate([{ $match: filter }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
     Lead.aggregate([{ $match: filter }, { $group: { _id: { $ifNull: ["$quality", "UNCLASSIFIED"] }, count: { $sum: 1 } } }]),
     Lead.countDocuments(filter),
+    isEmployee ? 0 : Lead.countDocuments({ creationSource: "EMPLOYEE_MANUAL" }),
+    isEmployee ? 0 : Lead.countDocuments({ assignedEmployeeId: null }),
+    isEmployee && assignedTo ? Lead.countDocuments({ ...filter, createdByEmployeeId: assignedTo }) : 0,
   ]);
 
   const byStatus = Object.fromEntries(grouped.map((g) => [g._id, g.count]));
   const byQuality = Object.fromEntries(qualityGrouped.map((g) => [g._id, g.count]));
+  const qualified = Object.entries(byQuality)
+    .filter(([key]) => key !== "UNCLASSIFIED")
+    .reduce((sum, [, count]) => sum + count, 0);
+
   return sendSuccess(res, {
     total,
     new: byStatus.New ?? 0,
     assigned: byStatus.Assigned ?? 0,
     inProgress: byStatus["In Progress"] ?? 0,
     converted: (byStatus.Approved ?? 0) + (byStatus.Completed ?? 0),
+    employeeCreated,
+    unassigned,
+    qualified,
+    createdByMe,
     byStatus,
     byQuality,
   });
@@ -138,30 +185,50 @@ export const getLead = asyncHandler(async (req, res) => {
   return sendSuccess(res, leadResponseForUser(lead, req.user));
 });
 
-/** POST /api/leads — manual entry; creates the client on the fly when needed. */
+/** POST /api/leads — Admin or active Employee manual entry; stored in central Lead collection. */
 export const createLead = asyncHandler(async (req, res) => {
-  const body = req.body;
+  const body = { ...req.body };
+  const isEmployeeCreator = req.user?.role === "EMPLOYEE";
   const submissionKey = req.get("Idempotency-Key")?.trim();
   if (submissionKey && !/^[\w-]{8,100}$/.test(submissionKey)) {
     throw ApiError.badRequest("Invalid idempotency key");
   }
-  if (submissionKey) {
-    const previous = await Lead.findOne({ submissionKey }).select("+submissionKey");
-    if (previous) return sendSuccess(res, leadResponse(previous));
+  const scopedSubmissionKey = submissionKey
+    ? (isEmployeeCreator ? `emp:${req.user._id}:${submissionKey}` : submissionKey)
+    : undefined;
+  if (scopedSubmissionKey) {
+    const previous = await Lead.findOne({ submissionKey: scopedSubmissionKey }).select("+submissionKey");
+    if (previous) return sendSuccess(res, leadResponseForUser(previous, req.user));
+  }
+
+  let employee = null;
+  if (isEmployeeCreator) {
+    const employeeId = req.user.employee?._id ?? req.user.employee;
+    const activeEmployee = employeeId ? await Employee.findById(employeeId) : null;
+    if (!activeEmployee || activeEmployee.isActive === false) {
+      throw ApiError.forbidden("An active employee account is required to create leads");
+    }
+    employee = activeEmployee;
+  } else if (body.assignedEmployeeId) {
+    employee = await Employee.findById(body.assignedEmployeeId);
+    if (!employee || !employee.isActive) {
+      throw ApiError.badRequest("Assigned employee was not found or is deactivated");
+    }
   }
 
   const phone = normalisePhone(body.phone);
   const alternatePhone = body.alternatePhone ? normalisePhone(body.alternatePhone) : undefined;
 
-  const employee = body.assignedEmployeeId
-    ? await Employee.findById(body.assignedEmployeeId)
-    : null;
-  if (body.assignedEmployeeId && (!employee || !employee.isActive)) {
-    throw ApiError.badRequest("Assigned employee was not found or is deactivated");
-  }
+  // Check for existing active leads on the same normalized mobile number as a non-blocking warning.
+  const existingMatches = await Lead.find({ phone }).select("code clientName status").limit(3).lean();
+  const warnings = existingMatches.length
+    ? [`Existing lead(s) found for mobile ${prettyPhone(phone)}: ${existingMatches.map((m) => m.code || m.clientName).join(", ")}`]
+    : [];
 
-  let client = body.clientId ? await Client.findById(body.clientId) : await Client.findOne({ phone });
-  if (body.clientId && !client) throw ApiError.badRequest("Client not found");
+  let client = !isEmployeeCreator && body.clientId
+    ? await Client.findById(body.clientId)
+    : await Client.findOne({ phone });
+  if (!isEmployeeCreator && body.clientId && !client) throw ApiError.badRequest("Client not found");
   if (!client) {
     const name = body.contactPersonName || body.clientName || body.company || prettyPhone(phone);
     try {
@@ -180,6 +247,22 @@ export const createLead = asyncHandler(async (req, res) => {
     }
   }
 
+  const actorName = isEmployeeCreator ? employee.name : (req.user?.name ?? "Admin");
+  const resolvedSource = isEmployeeCreator
+    ? (body.source && body.source !== "Manual" ? body.source : "EMPLOYEE_MANUAL")
+    : (body.source || "Manual");
+
+  // Never allow Employee payload to spoof creator, assignee, clientId, or Admin-only internalRemarks/budget.
+  if (isEmployeeCreator) {
+    delete body.clientId;
+    delete body.assignedEmployeeId;
+    delete body.internalRemarks;
+    delete body.budget;
+    delete body.createdBy;
+    delete body.createdByEmployeeId;
+    delete body.creationSource;
+  }
+
   let lead;
   try {
     lead = await Lead.create({
@@ -187,22 +270,35 @@ export const createLead = asyncHandler(async (req, res) => {
       phone,
       alternatePhone,
       clientId: client._id,
-      clientName: body.clientName || client.company || client.name,
+      clientName: body.clientName || body.company || client.company || client.name,
       company: body.company || body.clientName || client.company,
       email: body.email || client.email,
+      source: resolvedSource,
+      creationSource: isEmployeeCreator ? "EMPLOYEE_MANUAL" : "ADMIN_MANUAL",
+      createdBy: req.user._id,
+      createdByEmployeeId: isEmployeeCreator ? employee._id : undefined,
+      createdByName: actorName,
+      createdByRole: req.user.role,
       assignedEmployeeId: employee?._id,
       assignedDate: employee ? new Date() : undefined,
+      assignedBy: employee ? req.user._id : undefined,
+      assignedByName: employee ? actorName : undefined,
       status: employee ? "Assigned" : "New",
       deadline: body.deadline ? new Date(body.deadline) : undefined,
       enquiryDate: body.enquiryDate ? new Date(body.enquiryDate) : new Date(),
-      submissionKey,
+      submissionKey: scopedSubmissionKey,
       activity: [
-        { label: "Lead Created", actor: req.user?.name ?? "Admin", timestamp: new Date() },
+        {
+          label: isEmployeeCreator ? "Lead Created by Employee" : "Lead Created",
+          actor: actorName,
+          description: isEmployeeCreator ? `Added manually by ${employee.name}` : undefined,
+          timestamp: new Date(),
+        },
         ...(body.quality
-          ? [{ label: `Quality set to ${body.quality}`, actor: req.user?.name ?? "Admin", timestamp: new Date() }]
+          ? [{ label: `Quality set to ${body.quality}`, actor: actorName, timestamp: new Date() }]
           : []),
         ...(employee
-          ? [{ label: `Assigned to ${employee.name}`, actor: req.user?.name ?? "Admin", timestamp: new Date() }]
+          ? [{ label: `Assigned to ${employee.name}`, actor: actorName, timestamp: new Date() }]
           : []),
       ],
       qualityHistory: body.quality
@@ -210,7 +306,7 @@ export const createLead = asyncHandler(async (req, res) => {
             {
               fromQuality: null,
               toQuality: body.quality,
-              actor: req.user?.name ?? "Admin",
+              actor: actorName,
               actorId: req.user?._id,
               actorRole: req.user?.role,
               timestamp: new Date(),
@@ -219,16 +315,24 @@ export const createLead = asyncHandler(async (req, res) => {
         : [],
     });
   } catch (err) {
-    if (submissionKey && err?.code === 11000 && err.keyPattern?.submissionKey) {
-      const previous = await Lead.findOne({ submissionKey }).select("+submissionKey");
-      if (previous) return sendSuccess(res, leadResponse(previous));
+    if (scopedSubmissionKey && err?.code === 11000 && err.keyPattern?.submissionKey) {
+      const previous = await Lead.findOne({ submissionKey: scopedSubmissionKey }).select("+submissionKey");
+      if (previous) return sendSuccess(res, leadResponseForUser(previous, req.user));
     }
     throw err;
   }
 
   await recalcClientStats(client._id);
   emitEvent("lead:new", leadResponse(lead));
-  if (employee) {
+
+  if (isEmployeeCreator) {
+    await notifyOnce(`lead-created-by-emp:${lead._id}`, {
+      title: "Employee added a new lead",
+      description: `${employee.name} added ${lead.clientName} (${lead.service})`,
+      category: "Work",
+      href: `/master-admin/leads/${lead.code}`,
+    });
+  } else if (employee) {
     await Promise.all([
       notifyWork("Lead assigned", `${lead.requirement} assigned to ${employee.name}`, `/master-admin/leads/${lead.code}`),
       notifyEmployee(employee._id, {
@@ -239,25 +343,42 @@ export const createLead = asyncHandler(async (req, res) => {
     ]);
   }
 
-  return sendCreated(res, leadResponse(lead));
+  return sendCreated(
+    res,
+    leadResponseForUser(lead, req.user),
+    warnings.length ? { warnings } : undefined
+  );
 });
 
-/** PATCH /api/leads/:id */
+/** PATCH /api/leads/:id — Admin full edit; assigned Employee limited to safe customer/requirement fields. */
 export const updateLead = asyncHandler(async (req, res) => {
   const lead = await Lead.findOne(byIdOrCode(req.params.id));
   if (!lead) throw ApiError.notFound("Lead not found");
   if (!canEmployeeAccessLead(req.user, lead)) throw ApiError.notFound("Lead not found");
 
+  let parsedBody;
+  try {
+    parsedBody = req.user?.role === "EMPLOYEE"
+      ? leadSchemas.employeeUpdate.parse(req.body ?? {})
+      : leadSchemas.update.parse(req.body ?? {});
+  } catch (err) {
+    if (err?.issues) {
+      const details = err.issues.map((i) => ({ field: i.path.join("."), message: i.message }));
+      throw ApiError.unprocessable("Validation failed", details);
+    }
+    throw err;
+  }
+
   const previousStatus = lead.status;
   const previousQuality = lead.quality ?? null;
-  const { deadline, enquiryDate, alternatePhone, quality, ...fields } = req.body;
+  const { deadline, enquiryDate, alternatePhone, quality, ...fields } = parsedBody;
   Object.assign(lead, fields);
   if (deadline !== undefined) lead.deadline = deadline ? new Date(deadline) : undefined;
   if (enquiryDate !== undefined) lead.enquiryDate = enquiryDate ? new Date(enquiryDate) : undefined;
   if (alternatePhone !== undefined) lead.alternatePhone = alternatePhone ? normalisePhone(alternatePhone) : undefined;
   if (quality !== undefined) lead.quality = quality ?? undefined;
 
-  const actor = req.user?.name ?? "Admin";
+  const actor = req.user?.name ?? (req.user?.role === "EMPLOYEE" ? "Employee" : "Admin");
   if (quality !== undefined && (quality ?? null) !== previousQuality) {
     const nextQuality = quality ?? null;
     lead.qualityHistory.push({
@@ -270,8 +391,8 @@ export const updateLead = asyncHandler(async (req, res) => {
     });
     lead.log(`Quality changed to ${nextQuality ?? "Unclassified"}`, actor);
   }
-  if (req.body.status && req.body.status !== previousStatus) {
-    lead.log(`Status changed to ${req.body.status}`, actor);
+  if (parsedBody.status && parsedBody.status !== previousStatus) {
+    lead.log(`Status changed to ${parsedBody.status}`, actor);
   } else if (quality === undefined || (quality ?? null) === previousQuality) {
     lead.log("Lead updated", actor);
   }
@@ -280,7 +401,7 @@ export const updateLead = asyncHandler(async (req, res) => {
   return sendSuccess(res, leadResponseForUser(lead, req.user));
 });
 
-/** POST /api/leads/:id/assign */
+/** POST /api/leads/:id/assign — updates Sales owner while preserving original creator attribution. */
 export const assignLead = asyncHandler(async (req, res) => {
   const [lead, employee] = await Promise.all([
     Lead.findOne(byIdOrCode(req.params.id)),
@@ -293,12 +414,34 @@ export const assignLead = asyncHandler(async (req, res) => {
 
   const previousEmployeeId = lead.assignedEmployeeId;
   const assignmentChanged = String(previousEmployeeId ?? "") !== String(employee._id);
-  if (!assignmentChanged) return sendSuccess(res, lead.toJSON());
+  if (!assignmentChanged) return sendSuccess(res, leadResponse(lead));
 
+  const previousEmployee = previousEmployeeId
+    ? await Employee.findById(previousEmployeeId).select("name").lean()
+    : null;
+  const actorName = req.user?.name ?? "Admin";
+  const reason = req.body.reason?.trim() || "";
+
+  lead.reassignmentHistory.push({
+    fromEmployeeId: previousEmployeeId ?? null,
+    fromEmployeeName: previousEmployee?.name ?? "",
+    toEmployeeId: employee._id,
+    toEmployeeName: employee.name,
+    reassignedBy: req.user?._id,
+    reassignedByName: actorName,
+    reason,
+    timestamp: new Date(),
+  });
   lead.assignedEmployeeId = employee._id;
   lead.assignedDate = new Date();
+  lead.assignedBy = req.user?._id;
+  lead.assignedByName = actorName;
   if (lead.status === "New") lead.status = "Assigned";
-  lead.log(`Assigned to ${employee.name}`, req.user?.name ?? "Admin");
+  lead.log(
+    previousEmployeeId ? `Reassigned from ${previousEmployee?.name ?? "previous owner"} to ${employee.name}` : `Assigned to ${employee.name}`,
+    actorName,
+    reason || undefined
+  );
   await lead.save();
 
   await reassignActiveLeadVisits(lead, employee, req.user);
@@ -321,9 +464,9 @@ export const assignLead = asyncHandler(async (req, res) => {
         })
       : null,
   ]);
-  emitEvent("lead:updated", lead.toJSON());
+  emitEvent("lead:updated", leadResponse(lead));
 
-  return sendSuccess(res, lead.toJSON());
+  return sendSuccess(res, leadResponse(lead));
 });
 
 /** PATCH /api/leads/:id/status */
@@ -339,7 +482,7 @@ export const updateLeadStatus = asyncHandler(async (req, res) => {
   lead.log(`Status changed to ${req.body.status}`, req.user?.name ?? "Admin");
   await lead.save();
 
-  emitEvent("lead:updated", lead.toJSON());
+  emitEvent("lead:updated", leadResponse(lead));
   return sendSuccess(res, leadResponseForUser(lead, req.user));
 });
 
@@ -392,7 +535,7 @@ export const updateLeadQuality = asyncHandler(async (req, res) => {
   );
   if (!updated) throw ApiError.conflict("Lead quality was updated concurrently; please retry");
 
-  emitEvent("lead:updated", updated.toJSON());
+  emitEvent("lead:updated", leadResponse(updated));
   return sendSuccess(res, leadResponseForUser(updated, req.user));
 });
 

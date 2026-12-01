@@ -4,10 +4,12 @@ import { protect, authorize } from "../middleware/auth.js";
 
 const router = Router();
 
-router.use(protect, authorize("ADMIN"));
+router.use(protect);
 
-router.get("/dashboard", ctrl.dashboardSummary);
-router.get("/whatsapp", ctrl.whatsappAnalytics);
-router.get("/", ctrl.analytics);
+router.get("/employee-dashboard", authorize("EMPLOYEE"), ctrl.employeeDashboardSummary);
+
+router.get("/dashboard", authorize("ADMIN"), ctrl.dashboardSummary);
+router.get("/whatsapp", authorize("ADMIN"), ctrl.whatsappAnalytics);
+router.get("/", authorize("ADMIN"), ctrl.analytics);
 
 export default router;

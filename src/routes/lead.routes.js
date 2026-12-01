@@ -24,12 +24,12 @@ router.get("/:id", validate({ params: idParam }), ctrl.getLead);
 router.get("/:id/follow-ups", validate({ params: idParam, query: followUpSchemas.list }), followUpCtrl.listLeadFollowUps);
 router.get("/:leadId/visits", visitCtrl.listLeadVisits);
 
-router.post("/", authorize("ADMIN"), validate({ body: leadSchemas.create }), ctrl.createLead);
+router.post("/", validate({ body: leadSchemas.create }), ctrl.createLead);
 router.post("/:id/follow-ups", validate({ params: idParam, body: leadSchemas.followUp }), followUpCtrl.createLeadFollowUp);
 router.post("/:leadId/visits", validate({ body: visitSchemas.create }), visitCtrl.createLeadVisit);
 router.post("/:id/follow-ups/authorize-more", authorize("ADMIN"), validate({ params: idParam, body: leadSchemas.followUpAuthorization }), followUpCtrl.authorizeMoreFollowUps);
 router.post("/:id/follow-ups/close", authorize("ADMIN"), validate({ params: idParam }), followUpCtrl.closeLeadFollowUps);
-router.patch("/:id", authorize("ADMIN"), validate({ params: idParam, body: leadSchemas.update }), ctrl.updateLead);
+router.patch("/:id", validate({ params: idParam }), ctrl.updateLead);
 router.post("/:id/assign", authorize("ADMIN"), validate({ params: idParam, body: leadSchemas.assign }), ctrl.assignLead);
 router.patch("/:id/status", validate({ params: idParam, body: leadSchemas.status }), ctrl.updateLeadStatus);
 router.patch("/:id/quality", validate({ params: idParam, body: leadSchemas.quality }), ctrl.updateLeadQuality);

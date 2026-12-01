@@ -3,6 +3,7 @@ import {
   AVAILABILITY,
   CALL_RESPONSES,
   CONVERSATION_STATUSES,
+  CREATION_SOURCES,
   EMPLOYEE_DEPARTMENTS,
   EMPLOYMENT_TYPES,
   FILE_CATEGORIES,
@@ -20,7 +21,7 @@ import {
 } from "../models/common.js";
 import { normaliseCallResponse } from "../utils/crmMappings.js";
 import { FOLLOW_UP_COMMUNICATION_TYPES, FOLLOW_UP_INTEREST_LEVELS } from "../models/LeadFollowUp.js";
-import { QUOTATION_STATUSES } from "../models/Quotation.js";
+import { CUSTOMER_DECISION_EVIDENCE_TYPES, QUOTATION_STATUSES } from "../models/Quotation.js";
 
 const objectIdish = z.string().min(1);
 const optionalDate = z.union([z.string(), z.date()]).optional();
@@ -70,6 +71,11 @@ export const leadSchemas = {
     priority: z.enum([...PRIORITIES, "All"]).optional(),
     quality: z.enum([...LEAD_QUALITIES, "UNCLASSIFIED", "All"]).optional(),
     source: z.enum([...LEAD_SOURCES, "All"]).optional(),
+    creationSource: z.enum([...CREATION_SOURCES, "All"]).optional(),
+    createdByEmployeeId: z.string().optional(),
+    createdByMe: z.enum(["true", "false"]).optional(),
+    unassigned: z.enum(["true", "false"]).optional(),
+    qualified: z.enum(["true", "false"]).optional(),
     service: z.string().optional(),
     employeeId: z.string().optional(),
   }),
@@ -90,6 +96,9 @@ export const leadSchemas = {
     deadline: optionalDate,
     enquiryDate: optionalDate,
     budget: z.string().trim().max(50).optional(),
+    locationAddress: z.string().trim().max(500).optional(),
+    preferredContactTime: z.string().trim().max(120).optional(),
+    notes: z.string().trim().max(2000).optional(),
     source: z.enum(LEAD_SOURCES).default("Manual"),
     priority: z.enum(PRIORITIES).default("MEDIUM"),
     quality: z.enum(LEAD_QUALITIES).optional(),
@@ -107,6 +116,9 @@ export const leadSchemas = {
     deadline: optionalDate,
     enquiryDate: optionalDate,
     budget: z.string().trim().max(50).optional(),
+    locationAddress: z.string().trim().max(500).optional(),
+    preferredContactTime: z.string().trim().max(120).optional(),
+    notes: z.string().trim().max(2000).optional(),
     source: z.enum(LEAD_SOURCES).optional(),
     priority: z.enum(PRIORITIES).optional(),
     quality: z.enum(LEAD_QUALITIES).nullable().optional(),
@@ -114,7 +126,23 @@ export const leadSchemas = {
     company: z.string().optional(),
     email: z.string().email().optional().or(z.literal("")),
   }),
-  assign: z.object({ employeeId: objectIdish }),
+  employeeUpdate: z.object({
+    contactPersonName: z.string().trim().max(120).optional(),
+    alternatePhone: optionalPhoneInput,
+    company: z.string().trim().max(160).optional(),
+    email: z.string().email().max(254).optional().or(z.literal("")),
+    service: z.string().trim().min(1).max(120).optional(),
+    requirement: z.string().trim().min(1).max(5000).optional(),
+    description: z.string().max(5000).optional(),
+    quantitySizeDimensions: z.string().trim().max(300).optional(),
+    locationAddress: z.string().trim().max(500).optional(),
+    preferredContactTime: z.string().trim().max(120).optional(),
+    notes: z.string().trim().max(2000).optional(),
+  }).strict(),
+  assign: z.object({
+    employeeId: objectIdish,
+    reason: z.string().trim().max(500).optional().default(""),
+  }),
   status: z.object({ status: z.enum(LEAD_STATUSES) }),
   quality: z.object({
     quality: z.enum(LEAD_QUALITIES),
@@ -166,6 +194,7 @@ export const workSchemas = {
     priority: z.enum([...PRIORITIES, "All"]).optional(),
     employeeId: z.string().optional(),
     clientId: z.string().optional(),
+    leadId: z.string().optional(),
     upcomingOnly: z.enum(["true", "false"]).optional(),
   }),
   create: z.object({
@@ -173,11 +202,15 @@ export const workSchemas = {
     clientId: objectIdish,
     title: z.string().min(1, "Title is required"),
     description: z.string().optional().default(""),
+    scope: z.string().trim().max(5000).optional().default(""),
+    deliverables: z.string().trim().max(5000).optional().default(""),
     service: z.string().min(1, "Service is required"),
     priority: z.enum(PRIORITIES).default("MEDIUM"),
+    startDate: optionalDate,
     deadline: z.union([z.string(), z.date()]),
     employeeId: objectIdish.optional().or(z.literal("")),
     projectId: objectIdish.optional(),
+    teamDepartment: z.string().trim().max(120).optional().default(""),
   }),
   update: z.object({
     title: z.string().min(1).optional(),
@@ -358,8 +391,24 @@ export const quotationSchemas = {
   revisionRequest: z.object({ reason: z.string().trim().min(1).max(2000) }),
   send: z.object({ sentMethod: z.enum(["EMAIL", "WHATSAPP", "IN_PERSON", "OTHER"]) }),
   customerDecision: z.object({
-    decision: z.enum(["ACCEPTED", "REJECTED"]),
+    decision: z.enum(["ACCEPTED", "REJECTED", "CHANGES_REQUESTED"]),
+    evidenceType: z.enum(CUSTOMER_DECISION_EVIDENCE_TYPES).default("OTHER"),
+    evidenceReference: z.string().trim().max(300).optional().default(""),
     note: z.string().trim().max(2000).optional().default(""),
+  }),
+  convertToWork: z.object({
+    title: z.string().trim().min(2, "Work order title is required").max(200),
+    description: z.string().trim().max(5000).optional().default(""),
+    scope: z.string().trim().max(5000).optional().default(""),
+    deliverables: z.string().trim().max(5000).optional().default(""),
+    service: z.string().trim().min(1).max(160).optional(),
+    priority: z.enum(PRIORITIES).default("MEDIUM"),
+    startDate: optionalDate,
+    deadline: z.union([z.string(), z.date()]),
+    employeeId: objectIdish.optional().or(z.literal("")),
+    projectId: objectIdish.optional().or(z.literal("")),
+    teamDepartment: z.string().trim().max(120).optional().default(""),
+    notes: z.string().trim().max(3000).optional().default(""),
   }),
   expire: z.object({}),
   revision: z.object({}),

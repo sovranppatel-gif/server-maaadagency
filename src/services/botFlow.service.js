@@ -194,6 +194,8 @@ async function completeBotFlow(conversation, answers) {
     deadline: deadline && !Number.isNaN(deadline.valueOf()) ? deadline : undefined,
     budget: collected.budget,
     source: "WhatsApp",
+    creationSource: "WHATSAPP_BOT",
+    createdByName: "WhatsApp Bot",
     priority: "MEDIUM",
     status: "New",
     conversationId: conversation._id,

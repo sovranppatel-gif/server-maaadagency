@@ -6,11 +6,10 @@ import { Project } from "../models/Project.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess, sendCreated } from "../utils/apiResponse.js";
-import { buildMeta, byIdOrCode, escapeRegex, getPagination, getSort } from "../utils/query.js";
+import { buildMeta, byIdOrCode, escapeRegex, getPagination, getSort, isObjectId } from "../utils/query.js";
 import { q } from "../middleware/validate.js";
 import { recalcEmployeeStats } from "../services/stats.service.js";
 import { notifyEmployee, notifyWork } from "../services/notification.service.js";
-import { reassignActiveLeadVisits } from "./visit.controller.js";
 import { emitEvent } from "../config/socket.js";
 
 /** Guards the review workflow: only declared transitions are allowed. */
@@ -23,7 +22,7 @@ function assertTransition(work, next) {
 
 function buildFilter(query) {
   const filter = {};
-  const { search, status, priority, employeeId, clientId, upcomingOnly } = query;
+  const { search, status, priority, employeeId, clientId, leadId, upcomingOnly } = query;
 
   if (search) {
     const rx = new RegExp(escapeRegex(search), "i");
@@ -32,6 +31,7 @@ function buildFilter(query) {
   if (status && status !== "All") filter.status = status;
   if (priority && priority !== "All") filter.priority = priority;
   if (clientId) filter.clientId = clientId;
+  if (leadId) filter.leadId = isObjectId(leadId) ? leadId : { $in: [] };
   if (upcomingOnly === "true") {
     filter.deadline = { $gte: new Date() };
     filter.status = { $nin: ["APPROVED", "COMPLETED"] };
@@ -58,12 +58,19 @@ export const listWorks = asyncHandler(async (req, res) => {
   const filter = buildFilter(query);
   if (req.user.role === "EMPLOYEE") {
     const employeeId = req.user.employee?._id ?? req.user.employee;
-    filter.employeeId = employeeId ?? { $in: [] };
+    const isSalesOwnerView = query.leadId && isObjectId(query.leadId) && employeeId
+      ? Boolean(await Lead.exists({ _id: query.leadId, assignedEmployeeId: employeeId }))
+      : false;
+    if (!isSalesOwnerView) {
+      filter.employeeId = employeeId ?? { $in: [] };
+    }
   }
 
   const [items, total] = await Promise.all([
     Work.find(filter)
-      .select("-activity -attachments -revisionHistory -employeeReport")
+      .select(req.user.role === "EMPLOYEE"
+        ? "-activity -attachments -revisionHistory -employeeReport -acceptedAmountPaise"
+        : "-activity -attachments -revisionHistory -employeeReport")
       .sort(sort)
       .skip(skip)
       .limit(limit)
@@ -113,6 +120,7 @@ export const getWork = asyncHandler(async (req, res) => {
     result.project = { id: String(project._id), name: project.name, code: project.code };
   }
   if (req.user?.role === "EMPLOYEE") {
+    delete result.acceptedAmountPaise;
     const hideAttachmentUrls = (attachments = []) => attachments.map((attachment) => {
       const metadata = { ...attachment };
       delete metadata.url;
@@ -134,21 +142,26 @@ export const getWork = asyncHandler(async (req, res) => {
 
 /** POST /api/works */
 export const createWork = asyncHandler(async (req, res) => {
-  const { clientId, employeeId, leadId, deadline, ...rest } = req.body;
+  const { clientId, employeeId, leadId, deadline, startDate, ...rest } = req.body;
 
   const client = await Client.findById(clientId);
   if (!client) throw ApiError.badRequest("Client not found");
 
   const employee = employeeId ? await Employee.findById(employeeId) : null;
-  if (employeeId && !employee) throw ApiError.badRequest("Employee not found");
+  if (employeeId && (!employee || !employee.isActive)) {
+    throw ApiError.badRequest("Employee was not found or is deactivated");
+  }
 
+  const lead = leadId ? await Lead.findById(leadId) : null;
   const actor = req.user?.name ?? "Admin";
   const work = new Work({
     ...rest,
     clientId: client._id,
     clientName: client.company || client.name,
-    leadId: leadId || undefined,
+    leadId: lead?._id ?? leadId ?? undefined,
+    salesEmployeeId: lead?.assignedEmployeeId ?? undefined,
     employeeId: employee?._id,
+    startDate: startDate ? new Date(startDate) : undefined,
     deadline: new Date(deadline),
     status: employee ? "ASSIGNED" : "UNASSIGNED",
   });
@@ -157,22 +170,14 @@ export const createWork = asyncHandler(async (req, res) => {
   if (employee) work.log(`Assigned to ${employee.name}`, actor);
   await work.save();
 
-  // Keep the originating lead assignment in sync without changing its sales status.
-  let linkedLeadAssignment = null;
-  if (leadId) {
-    const lead = await Lead.findById(leadId);
-    if (lead) {
-      if (employee) {
-        const previousEmployeeId = lead.assignedEmployeeId;
-        if (String(previousEmployeeId ?? "") !== String(employee._id)) {
-          lead.assignedEmployeeId = employee._id;
-          lead.assignedDate = new Date();
-          linkedLeadAssignment = { code: lead.code, previousEmployeeId, lead };
-        }
-      }
-      lead.log("Work created from lead", actor);
-      await lead.save();
-    }
+  // Preserve Lead Sales Owner (lead.assignedEmployeeId) independently of execution Work assignment.
+  if (lead) {
+    lead.log(
+      `Work order created (${work.code})`,
+      actor,
+      employee ? `Execution assigned to ${employee.name}` : undefined
+    );
+    await lead.save();
   }
 
   if (employee) {
@@ -182,20 +187,6 @@ export const createWork = asyncHandler(async (req, res) => {
       description: work.title,
       href: `/employee/tasks/${work.code}`,
     });
-    if (linkedLeadAssignment) {
-      await reassignActiveLeadVisits(linkedLeadAssignment.lead, employee, req.user);
-      await notifyEmployee(employee._id, {
-        title: linkedLeadAssignment.previousEmployeeId ? "Lead reassigned to you" : "New lead assigned to you",
-        description: `${work.title}: lead assignment updated.`,
-        href: `/employee/leads/${linkedLeadAssignment.code}`,
-      });
-      if (linkedLeadAssignment.previousEmployeeId) {
-        await notifyEmployee(linkedLeadAssignment.previousEmployeeId, {
-          title: "Lead reassigned",
-          description: `The lead linked to ${work.title} was reassigned.`,
-        });
-      }
-    }
   }
   emitEvent("work:new", work.toJSON());
 

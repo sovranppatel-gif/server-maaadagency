@@ -24,7 +24,8 @@ export {
 export const PRIORITIES = ["LOW", "MEDIUM", "HIGH", "URGENT"];
 export const LEAD_STATUSES = ["New", "Assigned", "In Progress", "Submitted", "Changes Requested", "Approved", "Completed"];
 export const WORK_STATUSES = ["UNASSIGNED", "ASSIGNED", "IN_PROGRESS", "SUBMITTED", "CHANGES_REQUESTED", "APPROVED", "COMPLETED"];
-export const LEAD_SOURCES = ["WhatsApp", "Website", "Manual", "Referral", "Phone Call", "Office Walk-in", "Other"];
+export const LEAD_SOURCES = ["WhatsApp", "Website", "Manual", "EMPLOYEE_MANUAL", "Referral", "Phone Call", "Office Walk-in", "Other"];
+export const CREATION_SOURCES = ["WHATSAPP_BOT", "ADMIN_MANUAL", "EMPLOYEE_MANUAL", "EXCEL_IMPORT", "WEBSITE", "API", "OTHER"];
 export const AVAILABILITY = ["Available", "Busy", "On Leave"];
 export const EMPLOYEE_DEPARTMENTS = ["Sales", "Graphic Design", "Production", "Installation", "Accounts", "Administration", "Other"];
 export const EMPLOYMENT_TYPES = ["Full Time", "Part Time", "Contract", "Intern"];

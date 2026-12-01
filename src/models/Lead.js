@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { toJSONPlugin, codePlugin } from "./plugins.js";
-import { activitySchema, attachmentSchema, CALL_RESPONSES, LEAD_QUALITIES, LEAD_SOURCES, LEAD_STATUSES, PRIORITIES, ROLES } from "./common.js";
+import { activitySchema, attachmentSchema, CALL_RESPONSES, CREATION_SOURCES, LEAD_QUALITIES, LEAD_SOURCES, LEAD_STATUSES, PRIORITIES, ROLES } from "./common.js";
 
 const historicalFollowUpSchema = new mongoose.Schema(
   {
@@ -50,6 +50,21 @@ const qualityHistorySchema = new mongoose.Schema(
 );
 qualityHistorySchema.plugin(toJSONPlugin);
 
+const reassignmentHistorySchema = new mongoose.Schema(
+  {
+    fromEmployeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", default: null },
+    fromEmployeeName: { type: String, trim: true, default: "" },
+    toEmployeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", required: true },
+    toEmployeeName: { type: String, trim: true, default: "" },
+    reassignedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    reassignedByName: { type: String, trim: true, default: "" },
+    reason: { type: String, trim: true, maxlength: 500, default: "" },
+    timestamp: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+reassignmentHistorySchema.plugin(toJSONPlugin);
+
 const leadSchema = new mongoose.Schema(
   {
     clientId: { type: mongoose.Schema.Types.ObjectId, ref: "Client", required: true, index: true },
@@ -69,14 +84,25 @@ const leadSchema = new mongoose.Schema(
     deadline: Date,
     enquiryDate: Date,
     budget: String,
+    locationAddress: { type: String, trim: true, maxlength: 500 },
+    preferredContactTime: { type: String, trim: true, maxlength: 120 },
+    notes: { type: String, trim: true, maxlength: 2000 },
 
     source: { type: String, enum: LEAD_SOURCES, default: "WhatsApp", index: true },
+    creationSource: { type: String, enum: CREATION_SOURCES, default: "ADMIN_MANUAL", index: true },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
+    createdByEmployeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", index: true },
+    createdByName: { type: String, trim: true },
+    createdByRole: { type: String, enum: ROLES },
     priority: { type: String, enum: PRIORITIES, default: "MEDIUM", index: true },
     quality: { type: String, enum: LEAD_QUALITIES, index: true },
     status: { type: String, enum: LEAD_STATUSES, default: "New", index: true },
 
     assignedEmployeeId: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", index: true },
     assignedDate: Date,
+    assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    assignedByName: { type: String, trim: true },
+    reassignmentHistory: { type: [reassignmentHistorySchema], default: [] },
     followUpLimit: { type: Number, default: 4, min: 4 },
     followUpReviewRequired: { type: Boolean, default: false, index: true },
     followUpsClosed: { type: Boolean, default: false, index: true },

@@ -21,6 +21,23 @@ export const QUOTATION_APPROVAL_STATUSES = [
   "REVISION_REQUESTED",
 ];
 
+export const CUSTOMER_DECISION_STATUSES = [
+  "NOT_SENT",
+  "SENT",
+  "ACCEPTED",
+  "REJECTED",
+  "CHANGES_REQUESTED",
+];
+
+export const CUSTOMER_DECISION_EVIDENCE_TYPES = [
+  "EMAIL",
+  "WHATSAPP",
+  "SIGNED_DOCUMENT",
+  "IN_PERSON",
+  "PHONE_CALL",
+  "OTHER",
+];
+
 const lineItemSchema = new mongoose.Schema(
   {
     serviceId: { type: mongoose.Schema.Types.ObjectId, ref: "Service" },
@@ -62,10 +79,14 @@ const clientSnapshotSchema = new mongoose.Schema(
 
 const customerDecisionSchema = new mongoose.Schema(
   {
-    outcome: { type: String, enum: ["ACCEPTED", "REJECTED"], required: true },
+    outcome: { type: String, enum: ["ACCEPTED", "REJECTED", "CHANGES_REQUESTED"], required: true },
+    evidenceType: { type: String, enum: CUSTOMER_DECISION_EVIDENCE_TYPES, default: "OTHER" },
+    evidenceReference: { type: String, trim: true, maxlength: 300, default: "" },
     note: { type: String, default: "" },
     decidedAt: { type: Date, required: true },
     recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    recordedByName: { type: String, trim: true, default: "" },
+    quotationVersion: { type: Number },
   },
   { _id: false }
 );
@@ -97,7 +118,15 @@ const versionSnapshotSchema = new mongoose.Schema(
     revisionReason: String,
     revisionRequestedAt: Date,
     revisionRequestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    customerDecisionStatus: {
+      type: String,
+      enum: CUSTOMER_DECISION_STATUSES,
+      default: "NOT_SENT",
+    },
     customerDecision: { type: customerDecisionSchema, default: undefined },
+    convertedWorkId: { type: mongoose.Schema.Types.ObjectId, ref: "Work" },
+    convertedWorkCode: String,
+    convertedAt: Date,
     capturedAt: { type: Date, required: true },
   },
   { _id: false }
@@ -159,7 +188,19 @@ const quotationSchema = new mongoose.Schema(
     revisionReason: String,
     revisionRequestedAt: Date,
     revisionRequestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    customerDecisionStatus: {
+      type: String,
+      enum: CUSTOMER_DECISION_STATUSES,
+      default: "NOT_SENT",
+      index: true,
+    },
     customerDecision: { type: customerDecisionSchema, default: undefined },
+    customerDecisionHistory: { type: [customerDecisionSchema], default: [] },
+    convertedWorkId: { type: mongoose.Schema.Types.ObjectId, ref: "Work", index: true },
+    convertedWorkCode: String,
+    convertedAt: Date,
+    convertedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    convertedByName: String,
     versions: { type: [versionSnapshotSchema], default: [] },
     history: { type: [historySchema], default: [] },
   },

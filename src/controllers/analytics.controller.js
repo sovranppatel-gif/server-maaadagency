@@ -1,4 +1,7 @@
 import { Lead } from "../models/Lead.js";
+import { LeadFollowUp } from "../models/LeadFollowUp.js";
+import { LeadVisit } from "../models/LeadVisit.js";
+import { Quotation } from "../models/Quotation.js";
 import { Work } from "../models/Work.js";
 import { Employee } from "../models/Employee.js";
 import { Client } from "../models/Client.js";
@@ -39,7 +42,19 @@ export const dashboardSummary = asyncHandler(async (_req, res) => {
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
 
-  const [leadAgg, workAgg, employees, conversations, messagesToday, unreadAgg] = await Promise.all([
+  const [
+    leadAgg,
+    workAgg,
+    employees,
+    conversations,
+    messagesToday,
+    unreadAgg,
+    employeeCreatedLeads,
+    unassignedLeads,
+    qualifiedLeads,
+    quoteStats,
+    convertedWorkOrders,
+  ] = await Promise.all([
     Lead.aggregate([
       {
         $facet: {
@@ -53,23 +68,112 @@ export const dashboardSummary = asyncHandler(async (_req, res) => {
     Conversation.countDocuments(),
     Message.countDocuments({ timestamp: { $gte: todayStart } }),
     Conversation.aggregate([{ $group: { _id: null, unread: { $sum: "$unreadCount" } } }]),
+    Lead.countDocuments({ creationSource: "EMPLOYEE_MANUAL" }),
+    Lead.countDocuments({ assignedEmployeeId: null }),
+    Lead.countDocuments({ quality: { $in: ["HOT", "WARM", "COLD", "TRY", "WASTE"] } }),
+    Quotation.aggregate([
+      {
+        $facet: {
+          awaitingApproval: [{ $match: { status: "PENDING_APPROVAL" } }, { $count: "count" }],
+          awaitingCustomerDecision: [{ $match: { status: "SENT" } }, { $count: "count" }],
+          accepted: [
+            {
+              $match: {
+                $or: [{ customerDecisionStatus: "ACCEPTED" }, { status: "ACCEPTED" }],
+              },
+            },
+            { $count: "count" },
+          ],
+        },
+      },
+    ]),
+    Work.countDocuments({ quotationId: { $ne: null } }),
   ]);
 
   const leadsByStatus = Object.fromEntries((leadAgg[0]?.byStatus ?? []).map((g) => [g._id, g.count]));
   const worksByStatus = Object.fromEntries(workAgg.map((g) => [g._id, g.count]));
+  const quoteFacet = quoteStats[0] ?? {};
+  const activeWorkOrders =
+    (worksByStatus.UNASSIGNED ?? 0) +
+    (worksByStatus.ASSIGNED ?? 0) +
+    (worksByStatus.IN_PROGRESS ?? 0) +
+    (worksByStatus.SUBMITTED ?? 0) +
+    (worksByStatus.CHANGES_REQUESTED ?? 0) +
+    (worksByStatus.APPROVED ?? 0);
+  const completedWorkOrders = worksByStatus.COMPLETED ?? 0;
 
   return sendSuccess(res, {
     totalLeads: leadAgg[0]?.total?.[0]?.count ?? 0,
     newLeads: leadsByStatus.New ?? 0,
+    employeeCreatedLeads,
+    unassignedLeads,
+    qualifiedLeads,
+    quotationsAwaitingApproval: quoteFacet.awaitingApproval?.[0]?.count ?? 0,
+    quotationsAwaitingCustomerDecision: quoteFacet.awaitingCustomerDecision?.[0]?.count ?? 0,
+    acceptedQuotations: quoteFacet.accepted?.[0]?.count ?? 0,
+    convertedWorkOrders,
     activeWork: (worksByStatus.ASSIGNED ?? 0) + (worksByStatus.IN_PROGRESS ?? 0),
+    activeWorkOrders,
     pendingReview: (worksByStatus.SUBMITTED ?? 0) + (worksByStatus.CHANGES_REQUESTED ?? 0),
-    completed: worksByStatus.COMPLETED ?? 0,
+    completed: completedWorkOrders,
+    completedWorkOrders,
     employees,
     whatsappChats: conversations,
     messagesToday,
     unreadMessages: unreadAgg[0]?.unread ?? 0,
     leadsByStatus,
     worksByStatus,
+  });
+});
+
+/**
+ * GET /api/analytics/employee-dashboard
+ * Live operational counters strictly scoped to the signed-in employee.
+ */
+export const employeeDashboardSummary = asyncHandler(async (req, res) => {
+  const employeeId = req.user?.employee?._id ?? req.user?.employee;
+  if (!employeeId) {
+    return sendSuccess(res, {
+      myLeads: 0,
+      leadsCreatedByMe: 0,
+      myFollowUps: 0,
+      myVisits: 0,
+      myQuotations: 0,
+      myAssignedWorkOrders: 0,
+      activeWorkOrders: 0,
+      completedWorkOrders: 0,
+    });
+  }
+
+  const assignedLeadIds = await Lead.distinct("_id", { assignedEmployeeId: employeeId });
+
+  const [leadsCreatedByMe, myFollowUps, myVisits, myQuotations, workAgg] = await Promise.all([
+    Lead.countDocuments({ assignedEmployeeId: employeeId, createdByEmployeeId: employeeId }),
+    LeadFollowUp.countDocuments({ leadId: { $in: assignedLeadIds } }),
+    LeadVisit.countDocuments({ assignedEmployeeId: employeeId }),
+    Quotation.countDocuments({
+      assignedSalesEmployeeId: employeeId,
+      $or: [{ leadId: { $in: assignedLeadIds } }, { leadId: { $exists: false } }, { leadId: null }],
+    }),
+    Work.aggregate([
+      { $match: { employeeId } },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const byWorkStatus = Object.fromEntries(workAgg.map((g) => [g._id, g.count]));
+  const totalWorks = Object.values(byWorkStatus).reduce((sum, n) => sum + n, 0);
+  const completedWorkOrders = byWorkStatus.COMPLETED ?? 0;
+
+  return sendSuccess(res, {
+    myLeads: assignedLeadIds.length,
+    leadsCreatedByMe,
+    myFollowUps,
+    myVisits,
+    myQuotations,
+    myAssignedWorkOrders: totalWorks,
+    activeWorkOrders: Math.max(0, totalWorks - completedWorkOrders),
+    completedWorkOrders,
   });
 });
 
