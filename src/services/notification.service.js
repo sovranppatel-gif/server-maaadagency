@@ -2,16 +2,36 @@ import { Notification } from "../models/Notification.js";
 import { User } from "../models/User.js";
 import { emitEvent } from "../config/socket.js";
 import { logger } from "../config/logger.js";
+import { sendPushToUsers } from "./firebaseMessaging.service.js";
+
+function dispatchPushNonBlocking({ title, description, category, href, userId }) {
+  const pushTarget = userId
+    ? { userIds: [userId] }
+    : { roles: ["MASTER_ADMIN", "ADMIN"] };
+  Promise.resolve(
+    sendPushToUsers({
+      ...pushTarget,
+      title,
+      body: description,
+      href,
+      eventKey: category || "System",
+      data: { category: category || "System" },
+    })
+  ).catch((err) => {
+    logger.warn("Push dispatch skipped", { error: err?.message });
+  });
+}
 
 /**
  * Single funnel for notifications: persists the record and pushes it to any
- * connected dashboard over the realtime channel.
+ * connected dashboard over the realtime channel + optional FCM push.
  */
 export async function notify({ title, description = "", category = "System", href, userId = null }) {
   try {
     const doc = await Notification.create({ title, description, category, href, userId });
     const payload = doc.toJSON();
     emitEvent("notification:new", payload, userId ? `user:${userId}` : undefined);
+    dispatchPushNonBlocking({ title, description, category, href, userId });
     return payload;
   } catch (err) {
     // A notification must never break the business operation that triggered it.
@@ -44,6 +64,7 @@ export async function notifyOnce(dedupeKey, notification) {
     const payload = doc.toJSON();
     delete payload.dedupeKey;
     emitEvent("notification:new", payload, notification.userId ? `user:${notification.userId}` : undefined);
+    dispatchPushNonBlocking(notification);
     return payload;
   } catch (err) {
     if (err?.code === 11000 && err.keyPattern?.dedupeKey) return null;

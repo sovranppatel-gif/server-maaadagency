@@ -13,7 +13,7 @@ import { normaliseCallResponse } from "../utils/crmMappings.js";
 const isAdmin = (user) => user?.role === "ADMIN" || user?.role === "MASTER_ADMIN";
 const employeeIdOf = (user) => user?.employee?._id ?? user?.employee;
 
-function serializeFollowUp(doc, includeEmployee) {
+export function serializeFollowUp(doc, includeEmployee) {
   const data = doc.toJSON();
   delete data.idempotencyKey;
   delete data.submittedBy;
@@ -236,37 +236,36 @@ export const listLeadFollowUps = asyncHandler(async (req, res) => {
 });
 
 /** POST /api/leads/:id/follow-ups — attempt number is allocated by the server. */
-export const createLeadFollowUp = asyncHandler(async (req, res) => {
-  if (req.user?.role !== "EMPLOYEE") throw ApiError.forbidden("Only the assigned employee can submit a follow-up");
-  const employeeId = employeeIdOf(req.user);
-  if (!employeeId || !req.user.employee?.isActive) throw ApiError.forbidden("An active employee account is required");
-
-  const lead = await findLead(req.params.id);
-  if (!employeeOwnsLead(req.user, lead)) throw ApiError.notFound("Lead not found");
-
-  const idempotencyKey = req.get("Idempotency-Key")?.trim();
-  if (!idempotencyKey || !/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)) {
-    throw ApiError.badRequest("A valid Idempotency-Key header is required");
-  }
+export async function recordFollowUpAttempt({
+  lead,
+  user,
+  employeeId,
+  body,
+  idempotencyKey,
+  quotationMeta,
+}) {
   const existing = await LeadFollowUp.findOne({ leadId: lead._id, idempotencyKey }).select("+idempotencyKey");
   if (existing) {
     await ensureReviewNotification(lead, existing);
-    return sendSuccess(res, serializeFollowUp(existing, false));
+    return { followUp: existing, created: false };
   }
 
+  if (lead.dealStatus === "CLOSED_LOST") {
+    throw ApiError.conflict("This deal is closed lost; Master Admin must reopen it before recording follow-ups");
+  }
   if (lead.followUpsClosed) throw ApiError.conflict("Follow-ups are closed for this lead");
   if (lead.followUpReviewRequired) throw ApiError.conflict("The lead is awaiting Admin review before more follow-ups");
 
-  const contactedAt = new Date(req.body.contactedAt);
+  const contactedAt = new Date(body.contactedAt);
   if (Number.isNaN(contactedAt.getTime()) || contactedAt.getTime() > Date.now()) {
     throw ApiError.badRequest("Contact date and time cannot be in the future");
   }
-  const nextFollowUpAt = req.body.nextFollowUpAt ? new Date(req.body.nextFollowUpAt) : undefined;
+  const nextFollowUpAt = body.nextFollowUpAt ? new Date(body.nextFollowUpAt) : undefined;
   if (nextFollowUpAt && (Number.isNaN(nextFollowUpAt.getTime()) || nextFollowUpAt <= contactedAt)) {
     throw ApiError.badRequest("The next follow-up must be scheduled after the contact date and time");
   }
 
-  const rawCallResponse = req.body.callResponse?.trim();
+  const rawCallResponse = body.callResponse?.trim();
   const callResponse = rawCallResponse ? normaliseCallResponse(rawCallResponse) : undefined;
   if (rawCallResponse && !callResponse) {
     throw ApiError.badRequest("Invalid call response category");
@@ -282,16 +281,18 @@ export const createLeadFollowUp = asyncHandler(async (req, res) => {
 
     try {
       followUp = await LeadFollowUp.create({
-        ...req.body,
+        ...body,
         callResponse,
         callResponseRaw,
         leadId: lead._id,
         employeeId,
-        submittedBy: req.user._id,
+        submittedBy: user._id,
         contactedAt,
         nextFollowUpAt,
         attemptNumber,
         idempotencyKey,
+        ...(quotationMeta?.quotationId ? { quotationId: quotationMeta.quotationId } : {}),
+        ...(quotationMeta?.quotationNumber ? { quotationNumber: quotationMeta.quotationNumber } : {}),
       });
       break;
     } catch (error) {
@@ -299,7 +300,7 @@ export const createLeadFollowUp = asyncHandler(async (req, res) => {
       const duplicateRequest = await LeadFollowUp.findOne({ leadId: lead._id, idempotencyKey }).select("+idempotencyKey");
       if (duplicateRequest) {
         await ensureReviewNotification(lead, duplicateRequest);
-        return sendSuccess(res, serializeFollowUp(duplicateRequest, false));
+        return { followUp: duplicateRequest, created: false };
       }
       const duplicateAttempt = await LeadFollowUp.exists({ leadId: lead._id, attemptNumber });
       if (!duplicateAttempt || attempt === 4) throw ApiError.conflict("Could not allocate a follow-up attempt; please retry");
@@ -308,10 +309,40 @@ export const createLeadFollowUp = asyncHandler(async (req, res) => {
   if (!followUp) throw ApiError.conflict("Could not allocate a follow-up attempt; please retry");
 
   const activityDetail = callResponse ? `[${callResponse}] ${followUp.discussionNotes}` : followUp.discussionNotes;
-  lead.log(`Follow-up ${followUp.attemptNumber} recorded`, req.user.name, activityDetail);
+  lead.log(`Follow-up ${followUp.attemptNumber} recorded`, user.name, activityDetail);
+  if (["New", "Assigned"].includes(lead.status)) {
+    lead.status = "In Progress";
+  }
   await lead.save();
   await ensureReviewNotification(lead, followUp);
 
+  return { followUp, created: true };
+}
+
+export const createLeadFollowUp = asyncHandler(async (req, res) => {
+  if (req.user?.role !== "EMPLOYEE") throw ApiError.forbidden("Only the assigned employee can submit a follow-up");
+  const employeeId = employeeIdOf(req.user);
+  if (!employeeId || !req.user.employee?.isActive) throw ApiError.forbidden("An active employee account is required");
+
+  const lead = await findLead(req.params.id);
+  if (!employeeOwnsLead(req.user, lead)) throw ApiError.notFound("Lead not found");
+
+  const idempotencyKey = req.get("Idempotency-Key")?.trim();
+  if (!idempotencyKey || !/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)) {
+    throw ApiError.badRequest("A valid Idempotency-Key header is required");
+  }
+
+  const { followUp, created } = await recordFollowUpAttempt({
+    lead,
+    user: req.user,
+    employeeId,
+    body: req.body,
+    idempotencyKey,
+  });
+
+  if (!created) {
+    return sendSuccess(res, serializeFollowUp(followUp, false));
+  }
   return sendCreated(res, serializeFollowUp(followUp, false), {
     attempts: followUp.attemptNumber,
     limit: lead.followUpLimit ?? 4,

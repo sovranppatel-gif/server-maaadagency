@@ -1,4 +1,6 @@
 import { Notification } from "../models/Notification.js";
+import { DeviceToken } from "../models/DeviceToken.js";
+import { User } from "../models/User.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess } from "../utils/apiResponse.js";
@@ -62,4 +64,75 @@ export const deleteNotification = asyncHandler(async (req, res) => {
   const notification = await Notification.findOneAndDelete({ _id: req.params.id, ...audienceFilter(req) });
   if (!notification) throw ApiError.notFound("Notification not found");
   return sendSuccess(res, { id: String(notification._id), deleted: true });
+});
+
+/** POST /api/notifications/devices */
+export const registerDevice = asyncHandler(async (req, res) => {
+  const { token, platform = "WEB", deviceLabel = "Web Browser" } = req.body;
+  const userAgent = String(req.get("User-Agent") || "").slice(0, 300);
+
+  const doc = await DeviceToken.findOneAndUpdate(
+    { token },
+    {
+      $set: {
+        userId: req.user._id,
+        role: req.user.role,
+        employeeId: req.user.employee || undefined,
+        platform,
+        deviceLabel,
+        userAgent,
+        isActive: true,
+        lastSeenAt: new Date(),
+        invalidatedAt: undefined,
+      },
+    },
+    { upsert: true, new: true }
+  );
+
+  return sendSuccess(res, doc.toJSON());
+});
+
+/** DELETE /api/notifications/devices */
+export const unregisterDevice = asyncHandler(async (req, res) => {
+  const { token } = req.body;
+  await DeviceToken.updateMany(
+    { token, userId: req.user._id },
+    { $set: { isActive: false, invalidatedAt: new Date() } }
+  );
+  return sendSuccess(res, { unregistered: true });
+});
+
+/** GET /api/notifications/preferences */
+export const getNotificationPreferences = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select("notificationPreferences").lean();
+  const activeDevices = await DeviceToken.countDocuments({ userId: req.user._id, isActive: true });
+  return sendSuccess(res, {
+    preferences: user?.notificationPreferences || {
+      inApp: true,
+      push: true,
+      email: true,
+      mutedEvents: [],
+    },
+    activeDevices,
+  });
+});
+
+/** PATCH /api/notifications/preferences */
+export const updateNotificationPreferences = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select("notificationPreferences");
+  if (!user) throw ApiError.notFound("User not found");
+  const current = user.notificationPreferences || {
+    inApp: true,
+    push: true,
+    email: true,
+    mutedEvents: [],
+  };
+  user.notificationPreferences = {
+    inApp: req.body.inApp ?? current.inApp ?? true,
+    push: req.body.push ?? current.push ?? true,
+    email: req.body.email ?? current.email ?? true,
+    mutedEvents: Array.isArray(req.body.mutedEvents) ? req.body.mutedEvents : current.mutedEvents || [],
+  };
+  await user.save();
+  return sendSuccess(res, { preferences: user.notificationPreferences });
 });

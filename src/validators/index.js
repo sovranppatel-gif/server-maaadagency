@@ -22,6 +22,8 @@ import {
 import { normaliseCallResponse } from "../utils/crmMappings.js";
 import { FOLLOW_UP_COMMUNICATION_TYPES, FOLLOW_UP_INTEREST_LEVELS } from "../models/LeadFollowUp.js";
 import { CUSTOMER_DECISION_EVIDENCE_TYPES, QUOTATION_STATUSES } from "../models/Quotation.js";
+import { EMAIL_TEMPLATE_KEYS } from "../models/EmailTemplate.js";
+import { PAYMENT_METHODS, PAYMENT_STATUSES } from "../models/PaymentRecord.js";
 
 const objectIdish = z.string().min(1);
 const optionalDate = z.union([z.string(), z.date()]).optional();
@@ -61,6 +63,21 @@ export const authSchemas = {
   changePassword: z.object({
     currentPassword: z.string().min(1),
     newPassword: z.string().min(8, "Password must be at least 8 characters"),
+  }),
+  forgotPasswordRequest: z.object({
+    email: z.string().trim().email("A valid email is required").max(254),
+  }),
+  forgotPasswordVerify: z.object({
+    email: z.string().trim().email("A valid email is required").max(254),
+    otp: z.string().trim().regex(/^\d{6}$/, "OTP must be 6 digits"),
+  }),
+  forgotPasswordReset: z.object({
+    email: z.string().trim().email("A valid email is required").max(254),
+    resetToken: z.string().trim().min(32).max(200),
+    newPassword: z
+      .string()
+      .min(12, "Password must be at least 12 characters")
+      .max(128, "Password cannot exceed 128 characters"),
   }),
 };
 
@@ -184,6 +201,25 @@ export const leadSchemas = {
   }),
   followUpAuthorization: z.object({
     additionalAttempts: z.coerce.number().int().min(1).max(4),
+  }),
+  dealClosureRequest: z.object({
+    quotationId: objectIdish.optional().or(z.literal("")),
+    reasonCategory: z.enum([
+      "Price too high",
+      "Competitor selected",
+      "Budget unavailable",
+      "Requirement cancelled",
+      "Not interested",
+      "Other",
+    ]),
+    reason: z.string().trim().min(2, "Provide closure remarks").max(2000),
+  }),
+  dealClosureReview: z.object({
+    action: z.enum(["APPROVE", "REJECT"]),
+    note: z.string().trim().max(2000).optional().default(""),
+  }),
+  dealClosureReopen: z.object({
+    note: z.string().trim().max(1000).optional().default(""),
   }),
 };
 
@@ -352,6 +388,14 @@ const quotationLineItem = z.object({
 });
 
 const quotationDraftFields = {
+  title: z.string().trim().min(2, "Quotation title is required").max(200).optional().default(""),
+  scopeOfWork: z.string().trim().max(5000).optional().default(""),
+  deliverables: z.string().trim().max(5000).optional().default(""),
+  estimatedTimeline: z.string().trim().max(300).optional().default(""),
+  exclusions: z.string().trim().max(3000).optional().default(""),
+  advancePaymentType: z.enum(["NONE", "PERCENTAGE", "FIXED_INR"]).optional().default("NONE"),
+  advancePaymentValue: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().default(0),
+  paymentMilestones: z.string().trim().max(3000).optional().default(""),
   lineItems: z.array(quotationLineItem).min(1).max(100),
   validFrom: z.iso.datetime(),
   validUntil: z.iso.datetime(),
@@ -359,11 +403,15 @@ const quotationDraftFields = {
   paymentTerms: z.string().trim().max(3000).optional().default(""),
   termsAndConditions: z.string().trim().max(8000).optional().default(""),
   internalNotes: z.string().trim().max(3000).optional().default(""),
+  followUpId: objectIdish.optional().or(z.literal("")),
 };
 
 function validateQuotationDates(value, context) {
   if (new Date(value.validUntil) < new Date(value.validFrom)) {
     context.addIssue({ code: "custom", path: ["validUntil"], message: "Valid until must be on or after valid from" });
+  }
+  if (value.advancePaymentType === "PERCENTAGE" && Number(value.advancePaymentValue ?? 0) > 10_000) {
+    context.addIssue({ code: "custom", path: ["advancePaymentValue"], message: "Advance percentage cannot exceed 100%" });
   }
 }
 
@@ -389,12 +437,48 @@ export const quotationSchemas = {
   approve: z.object({}),
   reject: z.object({ reason: z.string().trim().min(1).max(2000) }),
   revisionRequest: z.object({ reason: z.string().trim().min(1).max(2000) }),
-  send: z.object({ sentMethod: z.enum(["EMAIL", "WHATSAPP", "IN_PERSON", "OTHER"]) }),
+  send: z.object({
+    sentMethod: z.enum(["EMAIL", "WHATSAPP", "IN_PERSON", "OTHER"]),
+    sentReference: z.string().trim().max(300).optional().default(""),
+    sentNote: z.string().trim().max(1500).optional().default(""),
+  }),
   customerDecision: z.object({
     decision: z.enum(["ACCEPTED", "REJECTED", "CHANGES_REQUESTED"]),
     evidenceType: z.enum(CUSTOMER_DECISION_EVIDENCE_TYPES).default("OTHER"),
     evidenceReference: z.string().trim().max(300).optional().default(""),
     note: z.string().trim().max(2000).optional().default(""),
+    requestedAmountPaise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    requestedChanges: z.string().trim().max(3000).optional().default(""),
+    followUpDate: optionalDate,
+    rejectionCategory: z.string().trim().max(120).optional().default(""),
+  }),
+  verifyCustomerDecision: z.object({
+    note: z.string().trim().max(2000).optional().default(""),
+    evidenceReference: z.string().trim().max(300).optional().default(""),
+  }),
+  followUpWithQuotation: z.object({
+    existingFollowUpId: objectIdish.optional().or(z.literal("")),
+    followUp: z.object({
+      communicationType: z.enum(FOLLOW_UP_COMMUNICATION_TYPES),
+      callResponse: z.string().trim().superRefine((val, ctx) => {
+        if (!normaliseCallResponse(val)) {
+          ctx.addIssue({ code: "custom", message: "Invalid call response category" });
+        }
+      }).optional(),
+      contactedAt: z.iso.datetime(),
+      customerResponse: z.string().trim().max(3000).optional().default(""),
+      discussionNotes: z.string().trim().min(1).max(5000),
+      nextFollowUpAt: z.iso.datetime().optional(),
+      interestLevel: z.enum(FOLLOW_UP_INTEREST_LEVELS),
+      quotationRequired: z.boolean().default(true),
+      employeeRemarks: z.string().trim().max(2000).optional().default(""),
+    }),
+    quotation: z.object({
+      draftId: objectIdish.optional().or(z.literal("")),
+      submitForApproval: z.boolean().default(false),
+      assignedSalesEmployeeId: objectIdish.optional().or(z.literal("")),
+      ...quotationDraftFields,
+    }).superRefine(validateQuotationDates),
   }),
   convertToWork: z.object({
     title: z.string().trim().min(2, "Work order title is required").max(200),
@@ -520,6 +604,20 @@ export const notificationSchemas = {
     unreadOnly: z.enum(["true", "false"]).optional(),
   }),
   read: z.object({ read: z.boolean().optional() }),
+  registerDevice: z.object({
+    token: z.string().trim().min(20).max(512),
+    platform: z.enum(["WEB", "ANDROID", "IOS"]).default("WEB"),
+    deviceLabel: z.string().trim().max(120).optional(),
+  }),
+  unregisterDevice: z.object({
+    token: z.string().trim().min(20).max(512),
+  }),
+  updatePreferences: z.object({
+    inApp: z.boolean().optional(),
+    push: z.boolean().optional(),
+    email: z.boolean().optional(),
+    mutedEvents: z.array(z.string().trim().max(80)).max(30).optional(),
+  }),
 };
 
 export const fileSchemas = {
@@ -579,5 +677,109 @@ export const settingsSchemas = {
     enabled: z.boolean().optional(),
     confidenceThreshold: z.number().min(0).max(1).optional(),
     contextMessages: z.number().int().min(1).max(30).optional(),
+  }),
+};
+
+/* Communications, Email Templates, Payments, Chat -------------------------- */
+export const communicationSchemas = {
+  updateSettings: z.object({
+    emailAutomationEnabled: z.boolean().optional(),
+    fcmNotificationsEnabled: z.boolean().optional(),
+    approvalRequiredForScheduled: z.boolean().optional(),
+    senderName: z.string().trim().min(2).max(120).optional(),
+    senderEmail: z.string().trim().email().max(254).optional(),
+    replyToEmail: z.string().trim().email().max(254).optional().or(z.literal("")),
+    providerPreference: z.literal("smtp").optional(),
+  }),
+  testEmail: z.object({
+    recipientEmail: z.string().trim().email().max(254),
+    templateKey: z.enum(EMAIL_TEMPLATE_KEYS).default("QUOTATION_READY"),
+  }),
+  updateTemplate: z.object({
+    name: z.string().trim().min(2).max(160).optional(),
+    subject: z.string().trim().min(2).max(300).optional(),
+    htmlBody: z.string().min(10).max(30000).optional(),
+    textBody: z.string().min(4).max(15000).optional(),
+    active: z.boolean().optional(),
+  }),
+  previewTemplate: z.object({
+    variables: z.record(z.string(), z.unknown()).optional(),
+  }),
+  listEmails: paginationQuery.extend({
+    status: z.enum(["QUEUED", "PROCESSING", "SENT", "FAILED", "CANCELLED", "SUPPRESSED", "All"]).optional(),
+    category: z.enum(["SECURITY", "QUOTATION", "WORK", "PAYMENT", "MANUAL", "All"]).optional(),
+    templateKey: z.string().optional(),
+    leadId: z.string().optional(),
+    quotationId: z.string().optional(),
+    workId: z.string().optional(),
+    paymentId: z.string().optional(),
+  }),
+  sendQuotationEmail: z.object({
+    recipientEmail: z.string().trim().email().max(254).optional(),
+    subject: z.string().trim().min(2).max(300).optional(),
+    message: z.string().trim().max(5000).optional(),
+    attachPdf: z.boolean().default(true),
+  }),
+  notifyWorkCustomer: z.object({
+    recipientEmail: z.string().trim().email().max(254).optional(),
+    templateKey: z.enum([
+      "WORK_ORDER_STARTED",
+      "PROJECT_PROGRESS_UPDATE",
+      "WORK_MILESTONE_COMPLETED",
+      "WORK_COMPLETION",
+    ]).default("PROJECT_PROGRESS_UPDATE"),
+    message: z.string().trim().max(4000).optional(),
+  }),
+  addSuppression: z.object({
+    email: z.string().trim().email().max(254),
+    reason: z.string().trim().min(2).max(200).default("OPT_OUT"),
+  }),
+};
+
+export const paymentSchemas = {
+  list: paginationQuery.extend({
+    status: z.enum([...PAYMENT_STATUSES, "All"]).optional(),
+    workId: z.string().optional(),
+    quotationId: z.string().optional(),
+    clientId: z.string().optional(),
+  }),
+  create: z.object({
+    workId: objectIdish.optional(),
+    quotationId: objectIdish.optional(),
+    leadId: objectIdish.optional(),
+    clientId: objectIdish.optional(),
+    paymentMilestone: z.string().trim().min(2).max(200),
+    amountDuePaise: z.coerce.number().int().positive(),
+    dueDate: optionalDate,
+    paymentMethod: z.enum(PAYMENT_METHODS).default("BANK_TRANSFER"),
+    notes: z.string().trim().max(2000).optional(),
+    sendRequestEmail: z.boolean().default(false),
+  }),
+  update: z.object({
+    amountReceivedPaise: z.coerce.number().int().min(0).optional(),
+    paymentDate: optionalDate,
+    paymentMethod: z.enum(PAYMENT_METHODS).optional(),
+    referenceId: z.string().trim().max(200).optional(),
+    dueDate: optionalDate,
+    status: z.enum(PAYMENT_STATUSES).optional(),
+    notes: z.string().trim().max(2000).optional(),
+    verifyPayment: z.boolean().optional(),
+    sendReceiptEmail: z.boolean().optional(),
+  }),
+  requestReminder: z.object({
+    message: z.string().trim().max(2000).optional(),
+  }),
+};
+
+export const chatSchemas = {
+  createConversation: z.object({
+    type: z.enum(["DIRECT", "LEAD", "WORK"]),
+    targetUserId: objectIdish.optional(),
+    leadId: objectIdish.optional(),
+    workId: objectIdish.optional(),
+  }),
+  sendMessage: z.object({
+    body: z.string().trim().min(1, "Message cannot be empty").max(4000),
+    clientMessageId: z.string().trim().max(120).optional(),
   }),
 };

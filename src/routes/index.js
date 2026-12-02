@@ -16,6 +16,9 @@ import settingsRoutes from "./settings.routes.js";
 import followUpRoutes from "./followUp.routes.js";
 import quotationRoutes from "./quotation.routes.js";
 import visitRoutes from "./visit.routes.js";
+import communicationRoutes from "./communication.routes.js";
+import paymentRoutes from "./payment.routes.js";
+import chatRoutes from "./chat.routes.js";
 
 const router = Router();
 
@@ -43,5 +46,8 @@ router.use("/files", fileRoutes);
 router.use("/whatsapp", whatsappRoutes);
 router.use("/analytics", analyticsRoutes);
 router.use("/settings", settingsRoutes);
+router.use("/communications", communicationRoutes);
+router.use("/payments", paymentRoutes);
+router.use("/chat", chatRoutes);
 
 export default router;

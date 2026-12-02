@@ -1,11 +1,18 @@
+import crypto from "crypto";
 import { User } from "../models/User.js";
 import { Employee } from "../models/Employee.js";
+import { OtpVerification } from "../models/OtpVerification.js";
+import { DeviceToken } from "../models/DeviceToken.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess, sendCreated } from "../utils/apiResponse.js";
-import { signAccessToken, signRefreshToken, verifyRefreshToken } from "../utils/jwt.js";
+import { signAccessToken, signRefreshToken, verifyAccessToken, verifyRefreshToken } from "../utils/jwt.js";
 import { hashCredentialToken } from "../utils/credentialToken.js";
-import { isProd } from "../config/env.js";
+import { env, isProd } from "../config/env.js";
+import { createFirebaseCustomToken, revokeFirebaseTokens } from "../services/firebaseIdentity.service.js";
+import { deactivateUserDeviceTokens } from "../services/firebaseMessaging.service.js";
+import { enqueueEmailJob } from "../services/emailQueue.service.js";
+import { logger } from "../config/logger.js";
 
 const REFRESH_COOKIE = "refreshToken";
 const ADMIN_REFRESH_COOKIE = "adminRefreshToken";
@@ -65,8 +72,14 @@ export const login = asyncHandler(async (req, res) => {
     throw ApiError.unauthorized("Invalid email or password");
   }
   if (!user.isActive) throw ApiError.forbidden("This account has been deactivated");
-  if (user.role === "EMPLOYEE" && (!user.employee || !user.employee.isActive)) {
-    throw ApiError.forbidden("This employee account is inactive");
+  if (user.role === "EMPLOYEE") {
+    if (!user.employee) {
+      const linkedEmployee = await Employee.findOne({ loginAccountId: user._id }).select("isActive");
+      if (linkedEmployee) user.employee = linkedEmployee;
+    }
+    if (!user.employee || !user.employee.isActive) {
+      throw ApiError.forbidden("This employee account is inactive");
+    }
   }
 
   user.lastLoginAt = new Date();
@@ -126,8 +139,14 @@ export const refresh = asyncHandler(async (req, res) => {
     .select("+tokenVersion")
     .populate("employee", "isActive");
   if (!user || !user.isActive) throw ApiError.unauthorized("Account is no longer active");
-  if (user.role === "EMPLOYEE" && (!user.employee || !user.employee.isActive)) {
-    throw ApiError.unauthorized("Employee account is no longer active");
+  if (user.role === "EMPLOYEE") {
+    if (!user.employee) {
+      const linkedEmployee = await Employee.findOne({ loginAccountId: user._id }).select("isActive");
+      if (linkedEmployee) user.employee = linkedEmployee;
+    }
+    if (!user.employee || !user.employee.isActive) {
+      throw ApiError.unauthorized("Employee account is no longer active");
+    }
   }
   // Bumping tokenVersion (logout-all / password change) invalidates old tokens.
   if ((payload.v ?? 0) !== user.tokenVersion) throw ApiError.unauthorized("Session has been revoked");
@@ -139,7 +158,8 @@ export const refresh = asyncHandler(async (req, res) => {
 /** GET /api/auth/me */
 export const me = asyncHandler(async (req, res) => {
   const user = req.user;
-  const employee = user.employee ? await Employee.findById(user.employee).lean() : null;
+  const employeeId = user.employee?._id ?? user.employee;
+  const employee = employeeId ? await Employee.findById(employeeId).lean() : null;
   return sendSuccess(res, { ...presentUser(user), employee });
 });
 
@@ -157,6 +177,27 @@ export const logout = asyncHandler(async (req, res) => {
     res.clearCookie(ADMIN_REFRESH_COOKIE, clearOpts);
     res.clearCookie(EMPLOYEE_REFRESH_COOKIE, clearOpts);
   }
+
+  const deviceToken = req.body?.deviceToken ? String(req.body.deviceToken).trim() : "";
+  if (deviceToken) {
+    await DeviceToken.updateMany(
+      { token: deviceToken },
+      { $set: { isActive: false, invalidatedAt: new Date() } }
+    ).catch(() => {});
+  }
+
+  const authHeader = req.headers.authorization || "";
+  if (authHeader.startsWith("Bearer ")) {
+    try {
+      const payload = verifyAccessToken(authHeader.slice(7));
+      if (payload?.sub) {
+        await revokeFirebaseTokens(payload.sub);
+      }
+    } catch {
+      // Expired token on logout is non-fatal.
+    }
+  }
+
   return sendSuccess(res, { message: "Logged out" });
 });
 
@@ -172,6 +213,11 @@ export const changePassword = asyncHandler(async (req, res) => {
   user.passwordHash = await User.hashPassword(newPassword);
   user.tokenVersion += 1;
   await user.save();
+
+  await Promise.all([
+    deactivateUserDeviceTokens(user._id),
+    revokeFirebaseTokens(user._id),
+  ]).catch(() => {});
 
   res.clearCookie(cookieNameForRole(user.role), { ...cookieOptions, maxAge: undefined });
   res.clearCookie(REFRESH_COOKIE, { ...cookieOptions, maxAge: undefined });
@@ -218,5 +264,196 @@ export const completeEmployeeCredentialSetup = asyncHandler(async (req, res) => 
   );
   if (consumed.modifiedCount !== 1) throw ApiError.badRequest("This setup link is invalid or expired");
 
+  await Promise.all([
+    deactivateUserDeviceTokens(user._id),
+    revokeFirebaseTokens(user._id),
+  ]).catch(() => {});
+
   return sendSuccess(res, { message: "Password set. You can now sign in." });
+});
+
+function hashOtpSecret(value) {
+  return crypto
+    .createHmac("sha256", env.jwtAccessSecret || "otp-fallback-secret")
+    .update(String(value))
+    .digest("hex");
+}
+
+function safeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
+/** POST /api/auth/forgot-password/request-otp */
+export const requestEmployeeForgotPasswordOtp = asyncHandler(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const neutralMessage =
+    "If an active Employee account matches this email, a 6-digit verification OTP has been dispatched.";
+
+  const user = await User.findOne({ email, role: "EMPLOYEE", isActive: true })
+    .populate("employee", "isActive name")
+    .lean();
+
+  if (!user || !user.employee?.isActive) {
+    return sendSuccess(res, { message: neutralMessage });
+  }
+
+  const latestOtp = await OtpVerification.findOne({ email, purpose: "PASSWORD_RESET" })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  if (latestOtp) {
+    const elapsedSeconds = (Date.now() - new Date(latestOtp.createdAt).getTime()) / 1000;
+    if (elapsedSeconds < env.otpResendCooldownSeconds) {
+      return sendSuccess(res, { message: neutralMessage });
+    }
+  }
+
+  const otpCode = String(crypto.randomInt(100000, 1000000));
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + env.otpExpiryMinutes * 60 * 1000);
+
+  await OtpVerification.updateMany(
+    { email, purpose: "PASSWORD_RESET", usedAt: null },
+    { $set: { usedAt: now } }
+  );
+
+  await OtpVerification.create({
+    userId: user._id,
+    email,
+    purpose: "PASSWORD_RESET",
+    otpHash: hashOtpSecret(`${email}:${otpCode}`),
+    attempts: 0,
+    maxAttempts: env.otpMaxAttempts,
+    expiresAt,
+    requestedIp: req.ip || "",
+  });
+
+  const jobRes = await enqueueEmailJob({
+    templateKey: "PASSWORD_RESET_OTP",
+    recipientEmail: email,
+    recipientName: user.name || user.employee?.name || "Team Member",
+    variables: {
+      recipientName: user.name || user.employee?.name || "Team Member",
+      otpCode,
+      expiryMinutes: String(env.otpExpiryMinutes),
+    },
+    category: "SECURITY",
+    relatedModel: "User",
+    relatedId: user._id,
+    relatedCode: email,
+    createdByName: "Password Reset Flow",
+    processImmediately: true,
+  });
+
+  if (jobRes?.job?.status === "FAILED") {
+    logger.warn("Employee password reset OTP email failed to dispatch", {
+      email,
+      reason: jobRes.job.lastError,
+    });
+  }
+
+  return sendSuccess(res, { message: neutralMessage });
+});
+
+/** POST /api/auth/forgot-password/verify-otp */
+export const verifyEmployeeForgotPasswordOtp = asyncHandler(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const otp = String(req.body.otp || "").trim();
+  const now = new Date();
+
+  const record = await OtpVerification.findOne({
+    email,
+    purpose: "PASSWORD_RESET",
+    usedAt: null,
+  })
+    .sort({ createdAt: -1 })
+    .select("+otpHash");
+
+  if (!record || record.expiresAt <= now) {
+    throw ApiError.badRequest("OTP is invalid or has expired. Please request a new code.");
+  }
+
+  if (record.attempts >= record.maxAttempts) {
+    record.usedAt = now;
+    await record.save();
+    throw ApiError.tooManyRequests("Too many incorrect OTP attempts. Please request a new code.");
+  }
+
+  const candidateHash = hashOtpSecret(`${email}:${otp}`);
+  if (!safeEqualHex(record.otpHash, candidateHash)) {
+    record.attempts += 1;
+    if (record.attempts >= record.maxAttempts) {
+      record.usedAt = now;
+    }
+    await record.save();
+    throw ApiError.badRequest("Invalid verification code. Please check and try again.");
+  }
+
+  const rawResetToken = crypto.randomBytes(32).toString("hex");
+  record.usedAt = now;
+  record.resetTokenHash = hashOtpSecret(`${email}:reset:${rawResetToken}`);
+  record.resetTokenExpiresAt = new Date(now.getTime() + env.resetTokenExpiryMinutes * 60 * 1000);
+  await record.save();
+
+  return sendSuccess(res, {
+    verified: true,
+    resetToken: rawResetToken,
+    expiresInMinutes: env.resetTokenExpiryMinutes,
+  });
+});
+
+/** POST /api/auth/forgot-password/reset */
+export const resetEmployeePasswordWithOtp = asyncHandler(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const resetToken = String(req.body.resetToken || "").trim();
+  const newPassword = String(req.body.newPassword || "");
+  const now = new Date();
+  const tokenHash = hashOtpSecret(`${email}:reset:${resetToken}`);
+
+  const record = await OtpVerification.findOneAndUpdate(
+    {
+      email,
+      purpose: "PASSWORD_RESET",
+      resetTokenHash: tokenHash,
+      resetTokenUsedAt: null,
+      resetTokenExpiresAt: { $gt: now },
+    },
+    { $set: { resetTokenUsedAt: now } },
+    { new: true }
+  );
+
+  if (!record) {
+    throw ApiError.badRequest("Reset session is invalid or has expired. Please verify OTP again.");
+  }
+
+  const user = await User.findOne({ _id: record.userId, email, role: "EMPLOYEE", isActive: true })
+    .select("+tokenVersion");
+  if (!user) throw ApiError.forbidden("Employee account is inactive or unavailable");
+
+  const employee = user.employee
+    ? await Employee.findById(user.employee).select("isActive").lean()
+    : null;
+  if (!employee?.isActive) {
+    throw ApiError.forbidden("Employee profile is inactive");
+  }
+
+  user.passwordHash = await User.hashPassword(newPassword);
+  user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+  await user.save();
+
+  await Promise.all([
+    deactivateUserDeviceTokens(user._id),
+    revokeFirebaseTokens(user._id),
+  ]).catch(() => {});
+
+  return sendSuccess(res, {
+    message: "Password reset successful. You can now log in with your new password.",
+  });
+});
+
+/** POST /api/auth/firebase-token — Mints scoped Firebase Custom Token for authenticated CRM user. */
+export const mintFirebaseToken = asyncHandler(async (req, res) => {
+  const result = await createFirebaseCustomToken(req.user);
+  return sendSuccess(res, result);
 });

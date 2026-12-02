@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Lead } from "../models/Lead.js";
 import { LeadFollowUp } from "../models/LeadFollowUp.js";
 import { LeadVisit } from "../models/LeadVisit.js";
@@ -14,8 +15,15 @@ import { recalcClientStats } from "../services/stats.service.js";
 import { notifyEmployee, notifyOnce, notifyWork } from "../services/notification.service.js";
 import { reassignActiveLeadVisits } from "./visit.controller.js";
 import { emitEvent } from "../config/socket.js";
+import { upsertLeadConversation } from "../services/firebaseChat.service.js";
 
 /** Translates dashboard filters into a Mongo query without widening employee access. */
+function resolveEmployeeObjectId(user) {
+  const raw = user?.employee?._id ?? user?.employee;
+  if (!raw || !isObjectId(raw)) return null;
+  return new mongoose.Types.ObjectId(String(raw));
+}
+
 function buildFilter(query, user) {
   const filter = {};
   const {
@@ -62,7 +70,7 @@ function buildFilter(query, user) {
   if (service && service !== "All") filter.service = service;
 
   if (user?.role === "EMPLOYEE") {
-    const assignedTo = user.employee?._id ?? user.employee;
+    const assignedTo = resolveEmployeeObjectId(user);
     filter.assignedEmployeeId = assignedTo ?? { $in: [] };
     if (createdByMe === "true") {
       filter.createdByEmployeeId = assignedTo ?? { $in: [] };
@@ -71,18 +79,18 @@ function buildFilter(query, user) {
     if (unassigned === "true" || employeeId === "unassigned") {
       filter.assignedEmployeeId = null;
     } else if (employeeId && employeeId !== "All") {
-      filter.assignedEmployeeId = employeeId;
+      filter.assignedEmployeeId = isObjectId(employeeId) ? new mongoose.Types.ObjectId(String(employeeId)) : { $in: [] };
     }
     if (createdByEmployeeId && createdByEmployeeId !== "All") {
       if (!isObjectId(createdByEmployeeId)) throw ApiError.badRequest("Invalid creator employee ID");
-      filter.createdByEmployeeId = createdByEmployeeId;
+      filter.createdByEmployeeId = new mongoose.Types.ObjectId(String(createdByEmployeeId));
     }
   }
   return filter;
 }
 
 function canEmployeeAccessLead(user, lead) {
-  const employeeId = user?.employee?._id ?? user?.employee;
+  const employeeId = resolveEmployeeObjectId(user);
   return user?.role !== "EMPLOYEE" || Boolean(employeeId && String(lead.assignedEmployeeId) === String(employeeId));
 }
 
@@ -135,7 +143,14 @@ export const listLeads = asyncHandler(async (req, res) => {
 
   return sendSuccess(
     res,
-    items.map((doc) => ({ ...doc, id: String(doc._id), _id: undefined })),
+    items.map((doc) => ({
+      ...doc,
+      id: String(doc._id),
+      _id: undefined,
+      clientId: doc.clientId ? String(doc.clientId) : undefined,
+      assignedEmployeeId: doc.assignedEmployeeId ? String(doc.assignedEmployeeId) : undefined,
+      createdByEmployeeId: doc.createdByEmployeeId ? String(doc.createdByEmployeeId) : undefined,
+    })),
     { meta: buildMeta({ page, limit, total }) }
   );
 });
@@ -143,7 +158,7 @@ export const listLeads = asyncHandler(async (req, res) => {
 /** GET /api/leads/stats — counters for the Leads page header cards. */
 export const leadStats = asyncHandler(async (req, res) => {
   const isEmployee = req.user?.role === "EMPLOYEE";
-  const assignedTo = req.user?.employee?._id ?? req.user?.employee;
+  const assignedTo = resolveEmployeeObjectId(req.user);
   const filter = isEmployee
     ? { assignedEmployeeId: assignedTo ?? { $in: [] } }
     : {};
@@ -209,8 +224,12 @@ export const createLead = asyncHandler(async (req, res) => {
       throw ApiError.forbidden("An active employee account is required to create leads");
     }
     employee = activeEmployee;
-  } else if (body.assignedEmployeeId) {
-    employee = await Employee.findById(body.assignedEmployeeId);
+  } else if (body.assignedEmployeeId?.trim()) {
+    const targetEmployeeId = body.assignedEmployeeId.trim();
+    if (!isObjectId(targetEmployeeId)) {
+      throw ApiError.badRequest("Invalid assigned employee ID");
+    }
+    employee = await Employee.findById(targetEmployeeId);
     if (!employee || !employee.isActive) {
       throw ApiError.badRequest("Assigned employee was not found or is deactivated");
     }
@@ -283,6 +302,20 @@ export const createLead = asyncHandler(async (req, res) => {
       assignedDate: employee ? new Date() : undefined,
       assignedBy: employee ? req.user._id : undefined,
       assignedByName: employee ? actorName : undefined,
+      reassignmentHistory: employee
+        ? [
+            {
+              fromEmployeeId: null,
+              fromEmployeeName: "",
+              toEmployeeId: employee._id,
+              toEmployeeName: employee.name,
+              reassignedBy: req.user._id,
+              reassignedByName: actorName,
+              reason: "Assigned on lead creation",
+              timestamp: new Date(),
+            },
+          ]
+        : [],
       status: employee ? "Assigned" : "New",
       deadline: body.deadline ? new Date(body.deadline) : undefined,
       enquiryDate: body.enquiryDate ? new Date(body.enquiryDate) : new Date(),
@@ -464,6 +497,7 @@ export const assignLead = asyncHandler(async (req, res) => {
         })
       : null,
   ]);
+  upsertLeadConversation(lead, req.user?._id).catch(() => {});
   emitEvent("lead:updated", leadResponse(lead));
 
   return sendSuccess(res, leadResponse(lead));
@@ -474,8 +508,13 @@ export const updateLeadStatus = asyncHandler(async (req, res) => {
   const lead = await Lead.findOne(byIdOrCode(req.params.id));
   if (!lead) throw ApiError.notFound("Lead not found");
   if (!canEmployeeAccessLead(req.user, lead)) throw ApiError.notFound("Lead not found");
-  if (req.user?.role === "EMPLOYEE" && !["In Progress", "Submitted"].includes(req.body.status)) {
-    throw ApiError.forbidden("Employees may only move their assigned leads to In Progress or Submitted");
+  if (req.user?.role === "EMPLOYEE") {
+    if (["Approved", "Completed"].includes(lead.status)) {
+      throw ApiError.conflict("This lead has already been finalized by Admin");
+    }
+    if (!["In Progress", "Submitted"].includes(req.body.status)) {
+      throw ApiError.forbidden("Employees may only move their assigned leads to In Progress or Submitted");
+    }
   }
 
   lead.status = req.body.status;
@@ -553,4 +592,132 @@ export const deleteLead = asyncHandler(async (req, res) => {
 
   await recalcClientStats(lead.clientId);
   return sendSuccess(res, { id: String(lead._id), deleted: true });
+});
+
+/** POST /api/leads/:id/deal-closure/request — Assigned sales employee requests deal closure (e.g., after customer rejection). */
+export const requestLeadDealClosure = asyncHandler(async (req, res) => {
+  const lead = await Lead.findOne(byIdOrCode(req.params.id));
+  if (!lead) throw ApiError.notFound("Lead not found");
+
+  const isEmployee = req.user?.role === "EMPLOYEE";
+  if (isEmployee && !canEmployeeAccessLead(req.user, lead)) {
+    throw ApiError.notFound("Lead not found");
+  }
+  if (!isEmployee && req.user?.role !== "ADMIN" && req.user?.role !== "MASTER_ADMIN") {
+    throw ApiError.forbidden("Not authorized to request deal closure");
+  }
+  if (lead.dealStatus === "CLOSED_LOST") {
+    throw ApiError.conflict("This lead deal is already closed lost");
+  }
+  if (lead.dealStatus === "WON") {
+    throw ApiError.conflict("Won deals cannot be closed as lost");
+  }
+
+  let quotationNumber = "";
+  let quotationId;
+  if (req.body.quotationId) {
+    const { Quotation } = await import("../models/Quotation.js");
+    const quote = await Quotation.findOne({ _id: req.body.quotationId, leadId: lead._id }).select("quotationNumber");
+    if (!quote) throw ApiError.badRequest("Selected quotation does not belong to this lead");
+    quotationId = quote._id;
+    quotationNumber = quote.quotationNumber;
+  }
+
+  const now = new Date();
+  lead.dealStatus = "CLOSURE_REQUESTED";
+  lead.dealClosureRequest = {
+    status: "REQUESTED",
+    reasonCategory: req.body.reasonCategory,
+    reason: req.body.reason.trim(),
+    quotationId,
+    quotationNumber,
+    requestedBy: req.user._id,
+    requestedByEmployeeId: req.user?.employee?._id ?? req.user?.employee,
+    requestedByName: req.user?.name ?? "Team Member",
+    requestedAt: now,
+  };
+  lead.log(
+    "Deal closure requested",
+    req.user?.name,
+    `${req.body.reasonCategory}: ${req.body.reason.trim()}${quotationNumber ? ` (${quotationNumber})` : ""}`
+  );
+  await lead.save();
+
+  await notifyOnce(`lead:${lead._id}:closure-requested:${now.getTime()}`, {
+    title: "Deal closure requested",
+    description: `${lead.code || lead.clientName} · ${req.body.reasonCategory}${quotationNumber ? ` (${quotationNumber})` : ""}`,
+    category: "Work",
+    href: `/master-admin/leads/${lead._id}`,
+  });
+
+  return sendSuccess(res, leadResponseForUser(lead, req.user));
+});
+
+/** POST /api/leads/:id/deal-closure/review — Admin approves closure (Closed Lost) or rejects closure & requests follow-up. */
+export const reviewLeadDealClosure = asyncHandler(async (req, res) => {
+  const lead = await Lead.findOne(byIdOrCode(req.params.id));
+  if (!lead) throw ApiError.notFound("Lead not found");
+  if (lead.dealStatus !== "CLOSURE_REQUESTED" || lead.dealClosureRequest?.status !== "REQUESTED") {
+    throw ApiError.conflict("No pending deal closure request exists for this lead");
+  }
+
+  const now = new Date();
+  const note = req.body.note?.trim() || "";
+  const approved = req.body.action === "APPROVE";
+
+  lead.dealStatus = approved ? "CLOSED_LOST" : "OPEN";
+  lead.dealClosureRequest.status = approved ? "APPROVED" : "REJECTED";
+  lead.dealClosureRequest.reviewedBy = req.user._id;
+  lead.dealClosureRequest.reviewedByName = req.user?.name ?? "Master Admin";
+  lead.dealClosureRequest.reviewedAt = now;
+  lead.dealClosureRequest.reviewNote = note;
+  if (approved) {
+    lead.followUpsClosed = true;
+    lead.followUpsClosedAt = now;
+    lead.followUpsClosedBy = req.user._id;
+  }
+  lead.log(
+    approved ? "Deal closure approved (Closed Lost)" : "Deal closure rejected — follow-up requested",
+    req.user?.name,
+    note || lead.dealClosureRequest.reason
+  );
+  await lead.save();
+
+  if (lead.assignedEmployeeId) {
+    await notifyEmployee(lead.assignedEmployeeId, {
+      title: approved ? "Deal closure approved" : "Deal closure rejected — continue follow-up",
+      description: `${lead.code || lead.clientName}${note ? `: ${note.slice(0, 120)}` : ""}`,
+      category: "Work",
+      href: `/employee/leads/${lead.code || lead._id}`,
+    });
+  }
+
+  return sendSuccess(res, leadResponseForUser(lead, req.user));
+});
+
+/** POST /api/leads/:id/deal-closure/reopen — Admin reopens a Closed Lost deal. */
+export const reopenLeadDeal = asyncHandler(async (req, res) => {
+  const lead = await Lead.findOne(byIdOrCode(req.params.id));
+  if (!lead) throw ApiError.notFound("Lead not found");
+  if (lead.dealStatus !== "CLOSED_LOST") {
+    throw ApiError.conflict("Only closed-lost leads can be reopened");
+  }
+  const note = req.body.note?.trim() || "";
+  lead.dealStatus = "OPEN";
+  lead.followUpsClosed = false;
+  if (lead.dealClosureRequest) {
+    lead.dealClosureRequest.reviewNote = [lead.dealClosureRequest.reviewNote, note ? `Reopened: ${note}` : "Reopened by Master Admin"].filter(Boolean).join(" · ");
+  }
+  lead.log("Deal reopened by Master Admin", req.user?.name, note || "Lead reopened for active follow-ups and quotations");
+  await lead.save();
+
+  if (lead.assignedEmployeeId) {
+    await notifyEmployee(lead.assignedEmployeeId, {
+      title: "Closed deal reopened",
+      description: `${lead.code || lead.clientName} was reopened for follow-ups and quotations.`,
+      category: "Work",
+      href: `/employee/leads/${lead.code || lead._id}`,
+    });
+  }
+  return sendSuccess(res, leadResponseForUser(lead, req.user));
 });

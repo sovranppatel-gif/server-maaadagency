@@ -2,6 +2,7 @@ import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { verifyAccessToken } from "../utils/jwt.js";
 import { User } from "../models/User.js";
+import { Employee } from "../models/Employee.js";
 
 function extractToken(req) {
   const header = req.headers.authorization || "";
@@ -23,11 +24,18 @@ export const protect = asyncHandler(async (req, _res, next) => {
 
   const user = await User.findById(payload.sub)
     .select("+tokenVersion")
-    .populate("employee", "name role avatarColor isActive");
+    .populate("employee", "name role department avatarColor isActive");
   if (!user || !user.isActive) throw ApiError.unauthorized("Account is no longer active");
   if ((payload.v ?? 0) !== user.tokenVersion) throw ApiError.unauthorized("Session has been revoked");
-  if (user.role === "EMPLOYEE" && (!user.employee || !user.employee.isActive)) {
-    throw ApiError.unauthorized("Employee account is no longer active");
+  if (user.role === "EMPLOYEE") {
+    if (!user.employee) {
+      const linkedEmployee = await Employee.findOne({ loginAccountId: user._id })
+        .select("name role department avatarColor isActive");
+      if (linkedEmployee) user.employee = linkedEmployee;
+    }
+    if (!user.employee || !user.employee.isActive) {
+      throw ApiError.forbidden("Employee account is inactive or unlinked");
+    }
   }
 
   req.user = user;

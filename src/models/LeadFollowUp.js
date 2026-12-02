@@ -21,6 +21,8 @@ const leadFollowUpSchema = new mongoose.Schema(
     nextFollowUpAt: Date,
     interestLevel: { type: String, enum: FOLLOW_UP_INTEREST_LEVELS, required: true },
     quotationRequired: { type: Boolean, default: false },
+    quotationId: { type: mongoose.Schema.Types.ObjectId, ref: "Quotation" },
+    quotationNumber: { type: String, default: "" },
     employeeRemarks: { type: String, default: "", trim: true, maxlength: 2000 },
     idempotencyKey: { type: String, required: true, select: false },
   },

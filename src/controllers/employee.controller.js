@@ -11,6 +11,9 @@ import { q } from "../middleware/validate.js";
 import { avatarColorFor, normalisePhone } from "../utils/format.js";
 import { recalcEmployeeStats } from "../services/stats.service.js";
 import { createCredentialToken } from "../utils/credentialToken.js";
+import { revokeFirebaseTokens } from "../services/firebaseIdentity.service.js";
+import { deactivateUserDeviceTokens } from "../services/firebaseMessaging.service.js";
+import { revokeUserChatAccess } from "../services/firebaseChat.service.js";
 
 const INVITATION_TTL_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
@@ -120,9 +123,32 @@ export const listEmployees = asyncHandler(async (req, res) => {
     Employee.countDocuments(filter),
   ]);
 
+  let loginStatusByEmployee = new Map();
+  if (req.user.role !== "EMPLOYEE" && items.length > 0) {
+    const linkedUsers = await User.find({
+      employee: { $in: items.map((doc) => doc._id) },
+      role: "EMPLOYEE",
+    })
+      .select("employee isActive credentialSetupPurpose")
+      .select("+passwordHash")
+      .lean();
+    for (const linked of linkedUsers) {
+      loginStatusByEmployee.set(String(linked.employee), linked);
+    }
+  }
+
   return sendSuccess(
     res,
-    items.map((doc) => ({ ...doc, id: String(doc._id), _id: undefined })),
+    items.map((doc) => {
+      const linked = loginStatusByEmployee.get(String(doc._id)) ?? null;
+      const summary = req.user.role !== "EMPLOYEE" ? accessSummary(doc, linked) : null;
+      return {
+        ...doc,
+        id: String(doc._id),
+        _id: undefined,
+        ...(summary ? { loginStatus: summary.status } : {}),
+      };
+    }),
     { meta: buildMeta({ page, limit, total }) }
   );
 });
@@ -259,7 +285,16 @@ export const deactivateEmployee = asyncHandler(async (req, res) => {
   employee.isActive = false;
   employee.availability = "On Leave";
   await employee.save();
+  const linkedUsers = await User.find({ employee: employee._id }).select("_id").lean();
   await User.updateMany({ employee: employee._id }, { $set: { isActive: false }, $inc: { tokenVersion: 1 } });
+
+  for (const u of linkedUsers) {
+    await Promise.all([
+      deactivateUserDeviceTokens(u._id),
+      revokeFirebaseTokens(u._id),
+      revokeUserChatAccess(u._id),
+    ]).catch(() => {});
+  }
 
   return sendSuccess(res, employee.toJSON());
 });
@@ -378,6 +413,15 @@ export const updateEmployeeAccess = asyncHandler(async (req, res) => {
   user.isActive = req.body.enabled;
   user.tokenVersion = (user.tokenVersion ?? 0) + 1;
   await user.save();
+
+  if (!req.body.enabled) {
+    await Promise.all([
+      deactivateUserDeviceTokens(user._id),
+      revokeFirebaseTokens(user._id),
+      revokeUserChatAccess(user._id),
+    ]).catch(() => {});
+  }
+
   return sendSuccess(res, accessSummary(employee, user));
 });
 

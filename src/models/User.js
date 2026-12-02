@@ -22,6 +22,12 @@ const userSchema = new mongoose.Schema(
     isActive: { type: Boolean, default: true },
     lastLoginAt: Date,
     tokenVersion: { type: Number, default: 0, select: false },
+    notificationPreferences: {
+      inApp: { type: Boolean, default: true },
+      push: { type: Boolean, default: true },
+      email: { type: Boolean, default: true },
+      mutedEvents: { type: [String], default: [] },
+    },
   },
   { timestamps: true }
 );

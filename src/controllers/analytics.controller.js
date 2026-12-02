@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Lead } from "../models/Lead.js";
 import { LeadFollowUp } from "../models/LeadFollowUp.js";
 import { LeadVisit } from "../models/LeadVisit.js";
@@ -131,7 +132,11 @@ export const dashboardSummary = asyncHandler(async (_req, res) => {
  * Live operational counters strictly scoped to the signed-in employee.
  */
 export const employeeDashboardSummary = asyncHandler(async (req, res) => {
-  const employeeId = req.user?.employee?._id ?? req.user?.employee;
+  const rawEmployeeId = req.user?.employee?._id ?? req.user?.employee;
+  const employeeId =
+    rawEmployeeId && mongoose.Types.ObjectId.isValid(String(rawEmployeeId))
+      ? new mongoose.Types.ObjectId(String(rawEmployeeId))
+      : null;
   if (!employeeId) {
     return sendSuccess(res, {
       myLeads: 0,

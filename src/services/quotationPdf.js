@@ -117,6 +117,18 @@ export async function generateQuotationPdf({ quote, snapshot, general, logoPath 
     pdf.font("Helvetica").fontSize(8).fillColor("#4b4b4b").text(text, 48, y, { width: 499, lineGap: 2 });
     y = pdf.y + 2;
   };
+  const advanceLabel = snapshot.advancePaymentType === "PERCENTAGE" && Number(snapshot.advancePaymentValue || 0) > 0
+    ? `${(Number(snapshot.advancePaymentValue) / 100).toFixed(2).replace(/\.00$/, "")}% advance required`
+    : snapshot.advancePaymentType === "FIXED_INR" && Number(snapshot.advancePaymentValue || 0) > 0
+      ? `INR ${money(Number(snapshot.advancePaymentValue))} advance required`
+      : "";
+  printBlock("Quotation title", snapshot.title);
+  printBlock("Scope of work", snapshot.scopeOfWork);
+  printBlock("Deliverables", snapshot.deliverables);
+  printBlock("Estimated timeline", snapshot.estimatedTimeline);
+  printBlock("Exclusions", snapshot.exclusions);
+  printBlock("Advance payment", advanceLabel);
+  printBlock("Payment milestones", snapshot.paymentMilestones);
   printBlock("Payment terms", snapshot.paymentTerms);
   printBlock("Terms and conditions", snapshot.termsAndConditions);
 

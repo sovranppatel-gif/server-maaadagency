@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Work, WORK_TRANSITIONS } from "../models/Work.js";
 import { Lead } from "../models/Lead.js";
 import { Client } from "../models/Client.js";
@@ -11,6 +12,51 @@ import { q } from "../middleware/validate.js";
 import { recalcEmployeeStats } from "../services/stats.service.js";
 import { notifyEmployee, notifyWork } from "../services/notification.service.js";
 import { emitEvent } from "../config/socket.js";
+import { enqueueEmailJob } from "../services/emailQueue.service.js";
+import { upsertWorkConversation } from "../services/firebaseChat.service.js";
+
+async function dispatchWorkAutomationEmail({ work, templateKey, assigneeName = "", customMessage = "", idempotencyKey }) {
+  try {
+    if (!work?.clientId) return;
+    const client = await Client.findById(work.clientId).select("email name").lean();
+    if (!client?.email) return;
+
+    const resolvedAssignee = assigneeName
+      || (work.employeeId ? (await Employee.findById(work.employeeId).select("name").lean())?.name : "")
+      || "MAAAD Execution Team";
+
+    await enqueueEmailJob({
+      templateKey,
+      recipientEmail: client.email,
+      recipientName: work.clientName || client.name || "",
+      variables: {
+        clientName: work.clientName || client.name || "Client",
+        workCode: work.code || "",
+        workTitle: work.title || "",
+        service: work.service || "",
+        assigneeName: resolvedAssignee,
+        deadline: work.deadline ? new Date(work.deadline).toLocaleDateString("en-IN") : "TBD",
+        status: work.status || "",
+        progress: String(work.progress ?? 0),
+        progressNote: customMessage || work.progressNote || "Update logged on your work order.",
+        customMessage: customMessage || work.progressNote || "",
+      },
+      category: "WORK",
+      relatedModel: "Work",
+      relatedId: work._id,
+      relatedCode: work.code || "",
+      leadId: work.leadId,
+      quotationId: work.quotationId,
+      workId: work._id,
+      clientId: work.clientId,
+      idempotencyKey,
+      isAutomated: true,
+      processImmediately: true,
+    });
+  } catch {
+    // Non-blocking: email automation failures never interrupt Work Order operations.
+  }
+}
 
 /** Guards the review workflow: only declared transitions are allowed. */
 function assertTransition(work, next) {
@@ -42,10 +88,16 @@ function buildFilter(query) {
   return filter;
 }
 
+function resolveEmployeeObjectId(user) {
+  const raw = user?.employee?._id ?? user?.employee;
+  if (!raw || !isObjectId(raw)) return null;
+  return new mongoose.Types.ObjectId(String(raw));
+}
+
 function assertEmployeeOwnsWork(user, work) {
   if (user?.role !== "EMPLOYEE") return;
-  const employeeId = user.employee?._id ?? user.employee;
-  if (!employeeId || String(work.employeeId) !== String(employeeId)) {
+  const employeeId = resolveEmployeeObjectId(user);
+  if (!employeeId || String(work.employeeId ?? "") !== String(employeeId)) {
     throw ApiError.notFound("Work not found");
   }
 }
@@ -57,12 +109,16 @@ export const listWorks = asyncHandler(async (req, res) => {
   const sort = getSort(query, ["updatedAt", "createdAt", "deadline", "priority", "progress"], { updatedAt: -1 });
   const filter = buildFilter(query);
   if (req.user.role === "EMPLOYEE") {
-    const employeeId = req.user.employee?._id ?? req.user.employee;
-    const isSalesOwnerView = query.leadId && isObjectId(query.leadId) && employeeId
+    const employeeId = resolveEmployeeObjectId(req.user);
+    if (!employeeId) {
+      throw ApiError.forbidden("No active employee profile is linked to this account");
+    }
+    const isSalesOwnerView = query.leadId && isObjectId(query.leadId)
       ? Boolean(await Lead.exists({ _id: query.leadId, assignedEmployeeId: employeeId }))
       : false;
     if (!isSalesOwnerView) {
-      filter.employeeId = employeeId ?? { $in: [] };
+      // Execution listing is strictly scoped to canonical Employee._id regardless of any client filter params.
+      filter.employeeId = employeeId;
     }
   }
 
@@ -80,15 +136,32 @@ export const listWorks = asyncHandler(async (req, res) => {
 
   return sendSuccess(
     res,
-    items.map((doc) => ({ ...doc, id: String(doc._id), _id: undefined })),
+    items.map((doc) => {
+      const item = {
+        ...doc,
+        id: String(doc._id),
+        _id: undefined,
+        employeeId: doc.employeeId ? String(doc.employeeId) : undefined,
+        salesEmployeeId: doc.salesEmployeeId ? String(doc.salesEmployeeId) : undefined,
+        leadId: doc.leadId ? String(doc.leadId) : undefined,
+        quotationId: doc.quotationId ? String(doc.quotationId) : undefined,
+        clientId: doc.clientId ? String(doc.clientId) : undefined,
+        projectId: doc.projectId ? String(doc.projectId) : undefined,
+      };
+      if (req.user.role === "EMPLOYEE") delete item.acceptedAmountPaise;
+      return item;
+    }),
     { meta: buildMeta({ page, limit, total }) }
   );
 });
 
 /** GET /api/works/stats — counts behind the Work Management status tabs. */
 export const workStats = asyncHandler(async (req, res) => {
-  const employeeId = req.user.role === "EMPLOYEE" ? req.user.employee?._id ?? req.user.employee : null;
-  const filter = req.user.role === "EMPLOYEE" ? { employeeId: employeeId ?? { $in: [] } } : {};
+  const employeeId = req.user.role === "EMPLOYEE" ? resolveEmployeeObjectId(req.user) : null;
+  if (req.user.role === "EMPLOYEE" && !employeeId) {
+    throw ApiError.forbidden("No active employee profile is linked to this account");
+  }
+  const filter = req.user.role === "EMPLOYEE" ? { employeeId } : {};
   const [grouped, total] = await Promise.all([
     Work.aggregate([{ $match: filter }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
     Work.countDocuments(filter),
@@ -187,7 +260,14 @@ export const createWork = asyncHandler(async (req, res) => {
       description: work.title,
       href: `/employee/tasks/${work.code}`,
     });
+    dispatchWorkAutomationEmail({
+      work,
+      templateKey: "WORK_ORDER_STARTED",
+      assigneeName: employee.name,
+      idempotencyKey: `work:${work._id}:started:${employee._id}`,
+    });
   }
+  upsertWorkConversation(work, req.user?._id).catch(() => {});
   emitEvent("work:new", work.toJSON());
 
   return sendCreated(res, work.toJSON());
@@ -222,7 +302,7 @@ export const assignWork = asyncHandler(async (req, res) => {
 
   work.employeeId = employee._id;
   if (work.status === "UNASSIGNED") work.status = "ASSIGNED";
-  work.log(`Assigned to ${employee.name}`, req.user?.name ?? "Admin");
+  work.log(previousEmployeeId ? `Reassigned to ${employee.name}` : `Assigned to ${employee.name}`, req.user?.name ?? "Admin");
   await work.save();
 
   await Promise.all([
@@ -246,7 +326,16 @@ export const assignWork = asyncHandler(async (req, res) => {
         })
       : null,
   ]);
-  emitEvent("work:updated", work.toJSON(), `user:${employee._id}`);
+  upsertWorkConversation(work, req.user?._id).catch(() => {});
+  if (!previousEmployeeId) {
+    dispatchWorkAutomationEmail({
+      work,
+      templateKey: "WORK_ORDER_STARTED",
+      assigneeName: employee.name,
+      idempotencyKey: `work:${work._id}:started:${employee._id}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
 
   return sendSuccess(res, work.toJSON());
 });
@@ -289,6 +378,13 @@ export const updateProgress = asyncHandler(async (req, res) => {
   await work.save();
 
   if (work.employeeId) await recalcEmployeeStats(work.employeeId);
+  if (isStarting || [25, 50, 75].includes(Number(work.progress))) {
+    dispatchWorkAutomationEmail({
+      work,
+      templateKey: "PROJECT_PROGRESS_UPDATE",
+      idempotencyKey: `work:${work._id}:progress:${work.progress}:${work.status}`,
+    });
+  }
   return sendSuccess(res, work.toJSON());
 });
 
@@ -317,6 +413,12 @@ export const submitWork = asyncHandler(async (req, res) => {
 
   if (work.employeeId) await recalcEmployeeStats(work.employeeId);
   await notifyWork(`${actor} submitted work`, `${work.title} is ready for review`, `/master-admin/work/${work.code}`);
+  dispatchWorkAutomationEmail({
+    work,
+    templateKey: "WORK_MILESTONE_COMPLETED",
+    customMessage: req.body.summary,
+    idempotencyKey: `work:${work._id}:submitted:${work.revisionHistory?.length || 0}`,
+  });
   emitEvent("work:updated", work.toJSON());
 
   return sendSuccess(res, work.toJSON());
@@ -344,7 +446,16 @@ export const approveWork = asyncHandler(async (req, res) => {
         })
       : null,
   ]);
-  emitEvent("work:updated", work.toJSON(), work.employeeId ? `user:${work.employeeId}` : undefined);
+  upsertWorkConversation(work, req.user?._id).catch(() => {});
+  if (!previousEmployeeId) {
+    dispatchWorkAutomationEmail({
+      work,
+      templateKey: "WORK_ORDER_STARTED",
+      assigneeName: employee.name,
+      idempotencyKey: `work:${work._id}:started:${employee._id}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
 
   return sendSuccess(res, work.toJSON());
 });
@@ -381,7 +492,16 @@ export const requestChanges = asyncHandler(async (req, res) => {
         })
       : null,
   ]);
-  emitEvent("work:updated", work.toJSON(), work.employeeId ? `user:${work.employeeId}` : undefined);
+  upsertWorkConversation(work, req.user?._id).catch(() => {});
+  if (!previousEmployeeId) {
+    dispatchWorkAutomationEmail({
+      work,
+      templateKey: "WORK_ORDER_STARTED",
+      assigneeName: employee.name,
+      idempotencyKey: `work:${work._id}:started:${employee._id}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
 
   return sendSuccess(res, work.toJSON());
 });
@@ -407,6 +527,11 @@ export const completeWork = asyncHandler(async (req, res) => {
   }
 
   emitEvent("work:updated", work.toJSON());
+  dispatchWorkAutomationEmail({
+    work,
+    templateKey: "WORK_COMPLETION",
+    idempotencyKey: `work:${work._id}:completed`,
+  });
   return sendSuccess(res, work.toJSON());
 });
 

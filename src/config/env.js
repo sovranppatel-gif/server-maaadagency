@@ -39,6 +39,43 @@ export const env = {
   aiConfidenceThreshold: clampUnit(process.env.AI_CONFIDENCE_THRESHOLD, 0.75),
   aiContextMessages: Math.max(1, Number(process.env.AI_CONTEXT_MESSAGES) || 10),
   aiTimeoutMs: Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 8000),
+
+  // Firebase Admin SDK (configuration-disabled by default when credentials are missing/placeholder).
+  firebaseProjectId: process.env.FIREBASE_PROJECT_ID || "",
+  firebaseClientEmail: process.env.FIREBASE_CLIENT_EMAIL || "",
+  firebasePrivateKey: (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n"),
+  firebaseFcmEnabled: String(process.env.FIREBASE_FCM_ENABLED || process.env.FCM_NOTIFICATIONS_ENABLED || "false").toLowerCase() === "true",
+  fcmNotificationsEnabled: String(process.env.FCM_NOTIFICATIONS_ENABLED || process.env.FIREBASE_FCM_ENABLED || "false").toLowerCase() === "true",
+  firebaseChatEnabled: String(process.env.FIREBASE_CHAT_ENABLED || "false").toLowerCase() === "true",
+
+  // Email delivery — Nodemailer SMTP only (configuration-disabled until SMTP credentials are set).
+  emailProvider: (process.env.EMAIL_PROVIDER || "smtp").toLowerCase().trim(),
+  emailFromName: process.env.EMAIL_FROM_NAME || "MAAAD Agency",
+  emailFromAddress: (process.env.EMAIL_FROM_ADDRESS || process.env.EMAIL_FROM || "").trim().toLowerCase(),
+  emailReplyTo: (process.env.EMAIL_REPLY_TO || process.env.EMAIL_FROM_ADDRESS || process.env.EMAIL_FROM || "").trim().toLowerCase(),
+  smtpHost: (process.env.SMTP_HOST || "").trim(),
+  smtpPort: Number(process.env.SMTP_PORT) || 465,
+  smtpSecure:
+    process.env.SMTP_SECURE !== undefined
+      ? String(process.env.SMTP_SECURE).toLowerCase() === "true"
+      : (Number(process.env.SMTP_PORT) || 465) === 465,
+  smtpUser: (process.env.SMTP_USER || "").trim(),
+  smtpPass: process.env.SMTP_PASS || "",
+  emailWebhookSecret: process.env.EMAIL_WEBHOOK_SECRET || "",
+
+  // OTP / password reset
+  otpExpiryMinutes: Math.max(1, Number(process.env.OTP_EXPIRY_MINUTES || process.env.EMAIL_OTP_TTL_MINUTES) || 10),
+  otpMaxAttempts: Math.max(1, Number(process.env.OTP_MAX_ATTEMPTS) || 5),
+  otpResendCooldownSeconds: Math.max(15, Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 60),
+  resetTokenExpiryMinutes: Math.max(5, Number(process.env.RESET_TOKEN_EXPIRY_MINUTES || process.env.PASSWORD_RESET_TOKEN_TTL_MINUTES) || 15),
+
+  // Communication automation
+  emailAutomationEnabled: String(process.env.EMAIL_AUTOMATION_ENABLED || "false").toLowerCase() === "true",
+  workProgressEmailMode: (process.env.WORK_PROGRESS_EMAIL_MODE || "MILESTONE").toUpperCase().trim(),
+  paymentRemindersEnabled: String(process.env.PAYMENT_REMINDERS_ENABLED || "false").toLowerCase() === "true",
+
+  // Scheduled cron jobs
+  cronSecret: process.env.CRON_SECRET || "",
 };
 
 function clampUnit(raw, fallback) {
