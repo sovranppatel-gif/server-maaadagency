@@ -17,6 +17,7 @@ import { Client } from "../src/models/Client.js";
 import { Lead } from "../src/models/Lead.js";
 import { Quotation } from "../src/models/Quotation.js";
 import { Work } from "../src/models/Work.js";
+import { PaymentRecord } from "../src/models/PaymentRecord.js";
 import { Notification } from "../src/models/Notification.js";
 import { LeadFollowUp } from "../src/models/LeadFollowUp.js";
 import { LeadVisit } from "../src/models/LeadVisit.js";
@@ -60,6 +61,7 @@ test(
       Lead.syncIndexes(),
       Quotation.syncIndexes(),
       Work.syncIndexes(),
+      PaymentRecord.syncIndexes(),
       Notification.syncIndexes(),
     ]);
 
@@ -298,7 +300,7 @@ test(
         await req(baseUrl, "POST", `/api/quotations/${quoteId}/convert-to-work`, {
           token: adminToken,
           headers: { "Idempotency-Key": "idem-e2e-early-conv-0001" },
-          body: { title: "Too Early", priority: "MEDIUM", deadline: new Date(Date.now() + 7 * 86400_000).toISOString() },
+          body: { title: "Too Early", priority: "MEDIUM", employeeId: String(execEmp._id), deadline: new Date(Date.now() + 7 * 86400_000).toISOString() },
         })
       ).status,
       409
@@ -376,12 +378,29 @@ test(
         await req(baseUrl, "POST", `/api/quotations/${quoteId}/convert-to-work`, {
           token: adminToken,
           headers: { "Idempotency-Key": "idem-e2e-conv-dup-0001" },
-          body: { title: "Dup", priority: "LOW", deadline: deadlineIso },
+          body: { title: "Dup", priority: "LOW", employeeId: String(execEmp._id), deadline: deadlineIso },
         })
       ).status,
       409
     );
     assert.equal(await Work.countDocuments({ quotationId: quoteId }), 1);
+    const conversionReplay = await req(baseUrl, "POST", `/api/quotations/${quoteId}/convert-to-work`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-e2e-conv-v2-0001" },
+      body: {
+        title: "Metro Retail Toll Plaza Hoarding",
+        service: "Hoarding",
+        priority: "HIGH",
+        deadline: deadlineIso,
+        employeeId: String(execEmp._id),
+        teamDepartment: "Production",
+        scope: "20x10 frontlit + lighting",
+        deliverables: "Fabricated frame, vinyl print, installation photos",
+      },
+    });
+    assert.equal(conversionReplay.status, 200);
+    assert.equal(await PaymentRecord.countDocuments({ workId }), 1);
+    assert.equal((await PaymentRecord.findOne({ workId }).select("dueDate").lean()).dueDate, undefined);
 
     // Execution Employee still cannot access Sales Lead, and Sales Owner can inspect linked work summary without financial secrets
     assert.equal((await req(baseUrl, "GET", `/api/leads/${leadId}`, { token: execToken })).status, 404);
@@ -430,5 +449,252 @@ test(
     assert.equal(execDash.status, 200);
     assert.ok(execDash.json.data.myAssignedWorkOrders >= 1);
     assert.ok(execDash.json.data.completedWorkOrders >= 1);
+
+    // 12. An accepted sent v1 remains actionable while v2 is still a draft.
+    const versionedLead = await req(baseUrl, "POST", "/api/leads", {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-lead-0001" },
+      body: {
+        clientName: "Metro Retail",
+        phone: "9810011224",
+        company: "Metro Retail Pvt Ltd",
+        service: "Hoarding",
+        requirement: "Versioned quotation acceptance test",
+      },
+    });
+    assert.equal(versionedLead.status, 201);
+    const versionedLeadId = String(versionedLead.json.data.id ?? versionedLead.json.data._id);
+    const versionedQuoteDraft = await req(baseUrl, "POST", "/api/quotations", {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-quote-create-0001" },
+      body: {
+        leadId: versionedLeadId,
+        validFrom: new Date().toISOString(),
+        validUntil: new Date(Date.now() + 15 * 86400_000).toISOString(),
+        advancePaymentType: "PERCENTAGE",
+        advancePaymentValue: 2500,
+        advancePaymentValueUnit: "BASIS_POINTS",
+        lineItems: [{
+          serviceName: "Hoarding",
+          description: "Synthetic versioned workflow test",
+          quantityMilli: 1000,
+          unit: "Unit",
+          unitRatePaise: 3000000,
+          discountBps: 0,
+          taxRateBps: 1800,
+        }],
+      },
+    });
+    assert.equal(versionedQuoteDraft.status, 201);
+    const versionedQuoteId = String(versionedQuoteDraft.json.data.id ?? versionedQuoteDraft.json.data._id);
+
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/submit`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-submit-0001" },
+    })).status, 200);
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/approve`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v1-approve-0001" },
+    })).status, 200);
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/sent`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v1-sent-0001" },
+      body: { sentMethod: "EMAIL" },
+    })).status, 200);
+    const versionTwoDraft = await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/revise`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-revise-0002" },
+    });
+    assert.equal(versionTwoDraft.status, 200);
+    assert.equal(versionTwoDraft.json.data.version, 2);
+    assert.equal(versionTwoDraft.json.data.status, "DRAFT");
+    const historicalPdf = await fetch(`${baseUrl}/api/quotations/${versionedQuoteId}/pdf?version=1`, {
+      headers: { Authorization: `Bearer ${salesToken}` },
+    });
+    assert.equal(historicalPdf.status, 200);
+    assert.match(historicalPdf.headers.get("content-type") ?? "", /application\/pdf/);
+    assert.equal((await historicalPdf.arrayBuffer()).byteLength > 1000, true);
+
+    const wrongVersionResponse = await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/customer-decision`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-wrong-version-0001" },
+      body: { decision: "ACCEPTED", version: 2, evidenceType: "PHONE_CALL" },
+    });
+    assert.equal(wrongVersionResponse.status, 409);
+
+    const versionOneAcceptance = await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/customer-decision`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-accept-0001" },
+      body: {
+        decision: "ACCEPTED",
+        version: 1,
+        evidenceType: "PHONE_CALL",
+        evidenceReference: "Synthetic acceptance evidence",
+      },
+    });
+    assert.equal(versionOneAcceptance.status, 200);
+    assert.equal(versionOneAcceptance.json.data.status, "DRAFT");
+    assert.equal(versionOneAcceptance.json.data.versions.find((item) => item.version === 1).status, "ACCEPTED");
+    assert.equal(versionOneAcceptance.json.data.versions.find((item) => item.version === 1).customerDecisionVerificationStatus, "PENDING_VERIFICATION");
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/verify-customer-decision`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v1-employee-verify-0001" },
+      body: { version: 1 },
+    })).status, 403);
+
+    const verifiedVersionOne = await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/verify-customer-decision`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v1-admin-verify-0001" },
+      body: { version: 1, note: "Synthetic v1 acceptance verified" },
+    });
+    assert.equal(verifiedVersionOne.status, 200);
+    assert.equal(verifiedVersionOne.json.data.versions.find((item) => item.version === 1).customerDecisionVerificationStatus, "VERIFIED");
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/submit`, {
+      token: salesToken,
+      headers: { "Idempotency-Key": "idem-v2-submit-0001" },
+    })).status, 200);
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/approve`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v2-approve-0001" },
+    })).status, 200);
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/sent`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v2-block-send-0001" },
+      body: { sentMethod: "EMAIL" },
+    })).status, 409);
+
+    const versionOneWork = await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/convert-to-work`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v1-convert-0001" },
+      body: {
+        version: 1,
+        title: "Synthetic v1 work assignment",
+        priority: "MEDIUM",
+        employeeId: String(execEmp._id),
+        deadline: new Date(Date.now() + 12 * 86400_000).toISOString(),
+      },
+    });
+    assert.equal(versionOneWork.status, 201);
+    assert.equal(versionOneWork.json.data.work.quotationVersion, 1);
+    assert.equal(versionOneWork.json.data.work.acceptedAmountPaise, 3540000);
+    assert.equal(versionOneWork.json.data.quotation.versions.find((item) => item.version === 1).convertedWorkCode, versionOneWork.json.data.work.code);
+    const versionOnePayment = await PaymentRecord.findOne({ workId: versionOneWork.json.data.work.id }).lean();
+    assert.equal(versionOnePayment.approvedTotalPaise, 3540000);
+    assert.equal(versionOnePayment.amountDuePaise, 885000);
+    assert.equal(versionOnePayment.paymentMilestone, "25% Advance Payment");
+    assert.equal(await Work.countDocuments({ quotationId: versionedQuoteId }), 1);
+    assert.equal((await req(baseUrl, "POST", `/api/quotations/${versionedQuoteId}/convert-to-work`, {
+      token: adminToken,
+      headers: { "Idempotency-Key": "idem-v1-convert-duplicate-0001" },
+      body: {
+        version: 1,
+        title: "Duplicate synthetic assignment",
+        priority: "LOW",
+        employeeId: String(execEmp._id),
+        deadline: new Date(Date.now() + 12 * 86400_000).toISOString(),
+      },
+    })).status, 409);
+
+    const paymentId = String(versionOnePayment._id);
+    const paymentWorkId = String(versionOneWork.json.data.work.id);
+    const executionLedgerDenied = await req(baseUrl, "GET", `/api/payments/work/${paymentWorkId}`, {
+      token: execToken,
+    });
+    assert.equal(executionLedgerDenied.status, 403);
+    const salesLedgerBefore = await req(baseUrl, "GET", `/api/payments/work/${paymentWorkId}`, {
+      token: salesToken,
+    });
+    assert.equal(salesLedgerBefore.status, 200);
+
+    const employeePaymentDenied = await req(baseUrl, "POST", `/api/payments/${paymentId}/transactions`, {
+      token: execToken,
+      body: {
+        amountPaise: 100_000,
+        paymentMethod: "UPI",
+        idempotencyKey: "phase6-exec-payment-0001",
+      },
+    });
+    assert.equal(employeePaymentDenied.status, 403);
+
+    const firstReport = await req(baseUrl, "POST", `/api/payments/${paymentId}/transactions`, {
+      token: salesToken,
+      body: {
+        amountPaise: 100_000,
+        paymentMethod: "UPI",
+        idempotencyKey: "phase6-sales-payment-0001",
+      },
+    });
+    assert.equal(firstReport.status, 201);
+    const firstTransaction = firstReport.json.data.transactions.at(-1);
+    const firstTransactionId = String(firstTransaction.id ?? firstTransaction._id);
+    assert.equal(firstReport.json.data.amountReceivedPaise, 0);
+
+    const concurrentReports = await Promise.all([
+      req(baseUrl, "POST", `/api/payments/${paymentId}/transactions`, {
+        token: salesToken,
+        body: { amountPaise: 400_000, paymentMethod: "UPI", idempotencyKey: "phase6-race-payment-0001" },
+      }),
+      req(baseUrl, "POST", `/api/payments/${paymentId}/transactions`, {
+        token: salesToken,
+        body: { amountPaise: 400_000, paymentMethod: "UPI", idempotencyKey: "phase6-race-payment-0002" },
+      }),
+    ]);
+    assert.deepEqual(concurrentReports.map((item) => item.status).sort(), [201, 409]);
+    const pendingLedger = await req(baseUrl, "GET", `/api/payments/work/${paymentWorkId}`, {
+      token: salesToken,
+    });
+    assert.equal(pendingLedger.json.data.summary.verifiedReceivedPaise, 0);
+    assert.equal(pendingLedger.json.data.summary.pendingVerificationPaise, 500_000);
+    const recordAfterRace = await PaymentRecord.findById(paymentId).lean();
+    const racingTransaction = recordAfterRace.transactions.find((item) => item.amountPaise === 400_000);
+    const rejectedTransaction = await req(
+      baseUrl,
+      "POST",
+      `/api/payments/${paymentId}/transactions/${racingTransaction._id}/verify`,
+      {
+        token: adminToken,
+        body: { decision: "REJECT", rejectionReason: "Synthetic rejected receipt", sendReceiptEmail: false },
+      }
+    );
+    assert.equal(rejectedTransaction.status, 200);
+    assert.equal(rejectedTransaction.json.data.amountReceivedPaise, 0);
+
+    const verifiedTransaction = await req(baseUrl, "POST", `/api/payments/${paymentId}/transactions/${firstTransactionId}/verify`, {
+      token: adminToken,
+      body: { decision: "VERIFY", sendReceiptEmail: false },
+    });
+    assert.equal(verifiedTransaction.status, 200);
+    assert.equal(verifiedTransaction.json.data.amountReceivedPaise, 100_000);
+    const duplicateReport = await req(baseUrl, "POST", `/api/payments/${paymentId}/transactions`, {
+      token: salesToken,
+      body: {
+        amountPaise: 100_000,
+        paymentMethod: "UPI",
+        idempotencyKey: "phase6-sales-payment-0001",
+      },
+    });
+    assert.equal(duplicateReport.status, 200);
+    assert.equal(duplicateReport.json.data.transactions.length, 2, "idempotent retries must not append a duplicate transaction");
+
+    const reversed = await req(baseUrl, "POST", `/api/payments/${paymentId}/transactions/${firstTransactionId}/reverse`, {
+      token: adminToken,
+      body: {
+        amountPaise: 50_000,
+        reason: "Synthetic reversal regression test",
+        idempotencyKey: "phase6-reversal-payment-0001",
+      },
+    });
+    assert.equal(reversed.status, 200);
+    assert.equal(reversed.json.data.amountReceivedPaise, 50_000);
+
+    const overScheduled = await req(baseUrl, "POST", "/api/payments", {
+      token: adminToken,
+      body: {
+        workId: paymentWorkId,
+        paymentMilestone: "Over-contract synthetic milestone",
+        amountDuePaise: 2_655_001,
+      },
+    });
+    assert.equal(overScheduled.status, 409);
   }
 );

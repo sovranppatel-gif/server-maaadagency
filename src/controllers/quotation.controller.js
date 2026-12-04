@@ -9,6 +9,7 @@ import { Quotation } from "../models/Quotation.js";
 import { Service } from "../models/Service.js";
 import { Work } from "../models/Work.js";
 import { PaymentRecord } from "../models/PaymentRecord.js";
+import { quoteMilestoneFilter, reserveWorkScheduleDelta } from "../services/paymentSchedule.service.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { sendCreated, sendSuccess } from "../utils/apiResponse.js";
@@ -16,6 +17,7 @@ import { buildMeta, escapeRegex, getPagination, isObjectId } from "../utils/quer
 import { q } from "../middleware/validate.js";
 import { loadGeneralSettings } from "../services/settings.service.js";
 import { calculateQuotationTotals } from "../services/quotationMath.js";
+import { calculateQuotationAdvancePaise } from "../services/financialCalculation.service.js";
 import { generateQuotationPdf } from "../services/quotationPdf.js";
 import { recalcClientStats, recalcEmployeeStats } from "../services/stats.service.js";
 import { notifyEmployeeOnce, notifyOnce, notifyWork } from "../services/notification.service.js";
@@ -33,12 +35,100 @@ const quoteLookup = (id) => isObjectId(id)
 function serializedQuote(quote, employeeView = false) {
   const data = quote.toJSON();
   delete data.creationIdempotencyKey;
+  const submittedEntries = (data.history ?? []).filter((entry) => entry.action === "submitted_for_approval");
+  if (submittedEntries.length > 0 && !data.submittedAt) {
+    data.submittedAt = submittedEntries[submittedEntries.length - 1].at;
+  }
   for (const entry of data.history ?? []) delete entry.idempotencyKey;
   if (employeeView) {
     delete data.internalNotes;
     for (const version of data.versions ?? []) delete version.internalNotes;
   }
   return data;
+}
+
+function formatConvertedWorkSummary(work, assignee, employee) {
+  const isAssignedExecutor = Boolean(
+    employee && work.employeeId && String(work.employeeId) === String(employee._id)
+  );
+  return {
+    id: String(work._id),
+    code: work.code || "",
+    title: work.title,
+    service: work.service,
+    status: work.status,
+    deadline: work.deadline,
+    progress: work.progress ?? 0,
+    ...(employee
+      ? {
+          canEmployeeOpen: isAssignedExecutor,
+          assignedEmployeeName: isAssignedExecutor
+            ? assignee?.name || "You"
+            : work.teamDepartment
+              ? `${work.teamDepartment} Team`
+              : "Execution Team Assigned",
+        }
+      : {
+          employeeId: work.employeeId ? String(work.employeeId) : undefined,
+          assignedEmployeeName: assignee?.name || "Unassigned",
+          assignedEmployeeRole: assignee?.role || "",
+          teamDepartment: work.teamDepartment || assignee?.department || "",
+          canEmployeeOpen: true,
+        }),
+  };
+}
+
+async function attachConvertedWorkSummary(quoteJson, { employee = null } = {}) {
+  if (!quoteJson) return quoteJson;
+  const versionIds = (quoteJson.versions ?? []).map((version) => version.convertedWorkId).filter(Boolean);
+  const workIds = [...new Set([quoteJson.convertedWorkId, ...versionIds].filter(Boolean).map(String))];
+  if (workIds.length === 0) return quoteJson;
+  const works = await Work.find({ _id: { $in: workIds } })
+    .select("code title service status deadline progress employeeId teamDepartment")
+    .lean();
+  const empIds = [...new Set(works.map((work) => work.employeeId).filter(Boolean).map(String))];
+  const employees = empIds.length
+    ? await Employee.find({ _id: { $in: empIds } }).select("name role department").lean()
+    : [];
+  const workMap = new Map(works.map((work) => [String(work._id), work]));
+  const employeeMap = new Map(employees.map((item) => [String(item._id), item]));
+  const attach = (item) => {
+    const work = workMap.get(String(item.convertedWorkId));
+    if (!work) return;
+    const assignee = work.employeeId ? employeeMap.get(String(work.employeeId)) ?? null : null;
+    item.convertedWorkSummary = formatConvertedWorkSummary(work, assignee, employee);
+  };
+  attach(quoteJson);
+  for (const version of quoteJson.versions ?? []) attach(version);
+  return quoteJson;
+}
+
+async function attachConvertedWorkSummaries(quoteJsonList, { employee = null } = {}) {
+  const workIds = quoteJsonList.flatMap((quote) => [
+    quote.convertedWorkId,
+    ...(quote.versions ?? []).map((version) => version.convertedWorkId),
+  ]).filter(Boolean);
+  if (workIds.length === 0) return quoteJsonList;
+  const works = await Work.find({ _id: { $in: workIds } })
+    .select("code title service status deadline progress employeeId teamDepartment")
+    .lean();
+  const empIds = [...new Set(works.map((w) => w.employeeId).filter(Boolean).map(String))];
+  const emps = empIds.length
+    ? await Employee.find({ _id: { $in: empIds } }).select("name role department").lean()
+    : [];
+  const workMap = new Map(works.map((w) => [String(w._id), w]));
+  const empMap = new Map(emps.map((e) => [String(e._id), e]));
+
+  for (const item of quoteJsonList) {
+    for (const target of [item, ...(item.versions ?? [])]) {
+      if (!target.convertedWorkId) continue;
+      const work = workMap.get(String(target.convertedWorkId));
+      if (!work) continue;
+      const assignee = work.employeeId ? empMap.get(String(work.employeeId)) || null : null;
+      target.convertedWorkSummary = formatConvertedWorkSummary(work, assignee, employee);
+    }
+  }
+  return quoteJsonList;
 }
 
 function requireIdempotencyKey(req) {
@@ -111,6 +201,9 @@ function buildQuotationContentFields(body, { existing } = {}) {
   const advancePaymentType = body.advancePaymentType ?? existing?.advancePaymentType ?? "NONE";
   const rawAdvanceValue = Number(body.advancePaymentValue ?? existing?.advancePaymentValue ?? 0);
   const advancePaymentValue = advancePaymentType === "NONE" ? 0 : Math.max(0, Math.trunc(rawAdvanceValue));
+  const advancePaymentValueUnit = advancePaymentType === "NONE"
+    ? undefined
+    : body.advancePaymentValueUnit ?? existing?.advancePaymentValueUnit;
   return {
     title: (body.title ?? existing?.title ?? "").trim(),
     scopeOfWork: (body.scopeOfWork ?? existing?.scopeOfWork ?? "").trim(),
@@ -119,6 +212,7 @@ function buildQuotationContentFields(body, { existing } = {}) {
     exclusions: (body.exclusions ?? existing?.exclusions ?? "").trim(),
     advancePaymentType,
     advancePaymentValue,
+    advancePaymentValueUnit,
     paymentMilestones: (body.paymentMilestones ?? existing?.paymentMilestones ?? "").trim(),
     paymentTerms: (body.paymentTerms ?? existing?.paymentTerms ?? "").trim(),
     termsAndConditions: (body.termsAndConditions ?? existing?.termsAndConditions ?? "").trim(),
@@ -126,12 +220,145 @@ function buildQuotationContentFields(body, { existing } = {}) {
 }
 
 function assertAdvanceWithinGrandTotal(content, totals) {
+  if (
+    content.advancePaymentType === "PERCENTAGE" &&
+    content.advancePaymentValue > 0 &&
+    content.advancePaymentValueUnit !== "BASIS_POINTS"
+  ) {
+    throw ApiError.badRequest("Percentage advances must be stored in basis points");
+  }
   if (content.advancePaymentType === "PERCENTAGE" && content.advancePaymentValue > 10_000) {
     throw ApiError.badRequest("Advance payment percentage cannot exceed 100%");
+  }
+  if (
+    content.advancePaymentType === "FIXED_INR" &&
+    content.advancePaymentValue > 0 &&
+    content.advancePaymentValueUnit !== "PAISE"
+  ) {
+    throw ApiError.badRequest("Fixed advances must be stored in paise");
   }
   if (content.advancePaymentType === "FIXED_INR" && content.advancePaymentValue > totals.grandTotalPaise) {
     throw ApiError.badRequest("Fixed advance payment cannot exceed quotation grand total");
   }
+}
+
+function getInitialMilestone(acceptedVersion, totalPaise, body) {
+  const type = acceptedVersion.advancePaymentType || "NONE";
+  const value = Number(acceptedVersion.advancePaymentValue || 0);
+  const unit = acceptedVersion.advancePaymentValueUnit;
+  const expectedUnit = type === "PERCENTAGE" ? "BASIS_POINTS" : type === "FIXED_INR" ? "PAISE" : undefined;
+  if (!Number.isSafeInteger(totalPaise) || totalPaise < 0) {
+    throw ApiError.unprocessable("Accepted quotation has an invalid total amount");
+  }
+  if (type === "NONE" || value === 0) {
+    return { amountDuePaise: totalPaise, label: "Full Project Payment", reviewNote: "" };
+  }
+
+  if (value > 0 && unit !== expectedUnit) {
+    if (body.legacyAdvanceDuePaise === undefined || !body.legacyAdvanceReviewNote) {
+      throw ApiError.conflict(
+        "This legacy advance has no unit metadata; provide a reviewed advance amount in paise before converting"
+      );
+    }
+    if (body.legacyAdvanceDuePaise > totalPaise) {
+      throw ApiError.badRequest("Reviewed legacy advance cannot exceed the accepted quotation total");
+    }
+    return {
+      amountDuePaise: body.legacyAdvanceDuePaise,
+      label: "Reviewed Legacy Advance",
+      reviewNote: body.legacyAdvanceReviewNote,
+    };
+  }
+
+  if (body.legacyAdvanceDuePaise !== undefined || body.legacyAdvanceReviewNote) {
+    throw ApiError.badRequest("Legacy advance overrides are only accepted for quotations without unit metadata");
+  }
+  if (type === "PERCENTAGE") {
+    let advance;
+    try {
+      advance = calculateQuotationAdvancePaise({ type, value, unit, totalPaise });
+    } catch (error) {
+      throw ApiError.unprocessable(error.message);
+    }
+    return {
+      amountDuePaise: advance,
+      label: `${Number((value / 100).toFixed(2))}% Advance Payment`,
+      reviewNote: "",
+    };
+  }
+  if (type === "FIXED_INR") {
+    try {
+      return {
+        amountDuePaise: calculateQuotationAdvancePaise({ type, value, unit, totalPaise }),
+        label: "Advance Payment",
+        reviewNote: "",
+      };
+    } catch (error) {
+      throw ApiError.unprocessable(error.message);
+    }
+  }
+  throw ApiError.unprocessable("Accepted quotation has an unsupported advance payment type");
+}
+
+async function ensureQuotationPaymentMilestone({ work, quote, version, actor, initialMilestone, totalPaise }) {
+  if (!totalPaise) return null;
+  const sourceKey = `quotation:${quote._id}:version:${version}:initial-payment`;
+  const existing = await PaymentRecord.findOne({ sourceKey });
+  if (existing) return existing;
+  const existingQuotationMilestone = await PaymentRecord.findOne({
+    ...quoteMilestoneFilter(work),
+    status: { $ne: "CANCELLED" },
+  });
+  if (existingQuotationMilestone) {
+    await reserveWorkScheduleDelta(work._id, 0);
+    return existingQuotationMilestone;
+  }
+  if (!initialMilestone.amountDuePaise) return null;
+
+  await reserveWorkScheduleDelta(work._id, initialMilestone.amountDuePaise);
+  try {
+    return await PaymentRecord.create({
+      sourceKey,
+      workId: work._id,
+      workCode: work.code,
+      quotationId: quote._id,
+      quotationNumber: quote.quotationNumber,
+      quotationVersion: version,
+      leadId: work.leadId,
+      clientId: work.clientId,
+      clientName: work.clientName,
+      salesEmployeeId: work.salesEmployeeId,
+      executionEmployeeId: work.employeeId,
+      approvedTotalPaise: totalPaise,
+      paymentMilestone: initialMilestone.label,
+      amountDuePaise: initialMilestone.amountDuePaise,
+      status: "UNPAID",
+      notes: [initialMilestone.reviewNote, acceptedVersionNotes(quote, version)].filter(Boolean).join(" · "),
+      auditHistory: [
+        {
+          action: "AUTO_CREATED_FROM_CONVERSION",
+          actorId: actor._id,
+          actorName: actor.name || "Master Admin",
+          amountPaise: initialMilestone.amountDuePaise,
+          note: [
+            `Generated from ${quote.quotationNumber} v${version}`,
+            initialMilestone.reviewNote ? `Legacy advance review: ${initialMilestone.reviewNote}` : "",
+          ].filter(Boolean).join(" · "),
+        },
+      ],
+    });
+  } catch (error) {
+    await reserveWorkScheduleDelta(work._id, -initialMilestone.amountDuePaise);
+    if (error?.code === 11000) {
+      const duplicate = await PaymentRecord.findOne({ sourceKey });
+      if (duplicate) return duplicate;
+    }
+    throw error;
+  }
+}
+
+function acceptedVersionNotes(quote, version) {
+  return quotationVersion(quote, version)?.paymentMilestones || "";
 }
 
 async function assertLeadOpenForQuotation(lead) {
@@ -175,10 +402,11 @@ function currentVersionSnapshot(quote) {
     exclusions: quote.exclusions || "",
     advancePaymentType: quote.advancePaymentType || "NONE",
     advancePaymentValue: quote.advancePaymentValue || 0,
+    advancePaymentValueUnit: quote.advancePaymentValueUnit,
     paymentMilestones: quote.paymentMilestones || "",
-    lineItems: quote.lineItems.map((item) => item.toObject()),
-    totals: quote.totals.toObject(),
-    clientDetails: quote.clientDetails.toObject(),
+    lineItems: quote.lineItems.map((item) => item?.toObject?.() ?? item),
+    totals: quote.totals?.toObject?.() ?? quote.totals,
+    clientDetails: quote.clientDetails?.toObject?.() ?? quote.clientDetails,
     leadCode: quote.leadCode,
     validFrom: quote.validFrom,
     validUntil: quote.validUntil,
@@ -193,6 +421,7 @@ function currentVersionSnapshot(quote) {
     sentBy: quote.sentBy,
     sentByName: quote.sentByName,
     sentMethod: quote.sentMethod,
+    sentVersion: quote.sentVersion,
     sentReference: quote.sentReference || "",
     sentNote: quote.sentNote || "",
     rejectionType: quote.rejectionType,
@@ -203,12 +432,54 @@ function currentVersionSnapshot(quote) {
     revisionRequestedBy: quote.revisionRequestedBy,
     customerDecisionStatus: quote.customerDecisionStatus ?? "NOT_SENT",
     customerDecisionVerificationStatus: quote.customerDecisionVerificationStatus ?? "NONE",
-    customerDecision: quote.customerDecision?.toObject(),
+    customerDecisionVerifiedAt: quote.customerDecisionVerifiedAt,
+    customerDecisionVerifiedBy: quote.customerDecisionVerifiedBy,
+    customerDecisionVerifiedByName: quote.customerDecisionVerifiedByName,
+    customerDecisionVerificationNote: quote.customerDecisionVerificationNote || "",
+    customerDecision: quote.customerDecision?.toObject?.() ?? quote.customerDecision,
     convertedWorkId: quote.convertedWorkId,
     convertedWorkCode: quote.convertedWorkCode,
     convertedAt: quote.convertedAt,
     capturedAt: new Date(),
   };
+}
+
+function quotationVersion(quote, version) {
+  const requested = Number(version ?? quote.version);
+  if (!Number.isInteger(requested) || requested < 1 || requested > quote.version) return null;
+  return requested === quote.version
+    ? currentVersionSnapshot(quote)
+    : quote.versions.find((item) => item.version === requested) ?? null;
+}
+
+function activeSentQuotationVersion(quote) {
+  const snapshots = [
+    ...(quote.versions ?? []).map((item) => item?.toObject?.() ?? item),
+    currentVersionSnapshot(quote),
+  ];
+  const latestSent = snapshots
+    .filter((item) => item.approvalStatus === "APPROVED" && (item.sentAt || item.sentVersion === item.version))
+    .sort((a, b) => b.version - a.version)[0];
+  if (
+    !latestSent ||
+    latestSent.status !== "SENT" ||
+    (latestSent.customerDecisionStatus && latestSent.customerDecisionStatus !== "SENT") ||
+    new Date(latestSent.validUntil).getTime() < Date.now()
+  ) return null;
+  if ((quote.customerDecisionHistory ?? []).some((decision) => decision.quotationVersion === latestSent.version)) return null;
+  return latestSent;
+}
+
+function acceptedQuotationVersion(quote, version) {
+  const snapshot = quotationVersion(quote, version);
+  if (
+    !snapshot ||
+    snapshot.approvalStatus !== "APPROVED" ||
+    snapshot.status !== "ACCEPTED" ||
+    snapshot.customerDecisionStatus !== "ACCEPTED" ||
+    snapshot.customerDecision?.outcome !== "ACCEPTED"
+  ) return null;
+  return snapshot;
 }
 
 async function applyTransition(quote, req, {
@@ -271,10 +542,9 @@ export const quotationCatalog = asyncHandler(async (req, res) => {
 export const listQuotations = asyncHandler(async (req, res) => {
   const query = q(req);
   const { page, limit, skip } = getPagination(query, { defaultLimit: 20, maxLimit: 100 });
+  const employee = req.user.role === "EMPLOYEE" ? await requireSalesEmployee(req) : null;
   const filter = {};
-
-  if (req.user.role === "EMPLOYEE") {
-    const employee = await requireSalesEmployee(req);
+  if (employee) {
     const leadIds = await Lead.distinct("_id", { assignedEmployeeId: employee._id });
     filter.assignedSalesEmployeeId = employee._id;
     filter.$and = [{
@@ -311,7 +581,9 @@ export const listQuotations = asyncHandler(async (req, res) => {
     Quotation.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit),
     Quotation.countDocuments(filter),
   ]);
-  return sendSuccess(res, quotes.map((quote) => serializedQuote(quote, req.user.role === "EMPLOYEE")), {
+  const serialized = quotes.map((quote) => serializedQuote(quote, Boolean(employee)));
+  await attachConvertedWorkSummaries(serialized, { employee });
+  return sendSuccess(res, serialized, {
     meta: buildMeta({ page, limit, total }),
   });
 });
@@ -431,7 +703,8 @@ export const createQuotation = asyncHandler(async (req, res) => {
 export const getQuotation = asyncHandler(async (req, res) => {
   const quote = await findQuote(req.params.id);
   const employee = await assertQuoteAccess(req, quote);
-  return sendSuccess(res, serializedQuote(quote, Boolean(employee)));
+  const data = await attachConvertedWorkSummary(serializedQuote(quote, Boolean(employee)), { employee });
+  return sendSuccess(res, data);
 });
 
 /** PATCH /api/quotations/:id — draft or Admin pre-approval edit; totals are recalculated. */
@@ -479,6 +752,11 @@ export const updateQuotationDraft = asyncHandler(async (req, res) => {
     { new: true, runValidators: true }
   );
   if (!updated) throw ApiError.conflict("Quotation changed while it was being edited; reload and retry");
+  emitEvent("quotation:updated", {
+    id: String(updated._id),
+    leadId: updated.leadId ? String(updated.leadId) : undefined,
+    status: updated.status,
+  });
   return sendSuccess(res, serializedQuote(updated, Boolean(employee)));
 });
 
@@ -611,6 +889,14 @@ export const requestQuotationRevision = asyncHandler(async (req, res) => {
 export const recordQuotationSent = asyncHandler(async (req, res) => {
   const quote = await findQuote(req.params.id);
   const employee = await assertQuoteAccess(req, quote);
+  const acceptedPriorVersion = (quote.versions ?? []).some((version) =>
+    version.customerDecisionStatus === "ACCEPTED" ||
+    version.customerDecision?.outcome === "ACCEPTED" ||
+    version.convertedWorkId
+  );
+  if (acceptedPriorVersion) {
+    throw ApiError.conflict("An earlier quotation version was accepted or assigned; Master Admin must resolve it before sending this revision");
+  }
   if (quote.leadId) {
     const lead = await Lead.findById(quote.leadId).select("dealStatus");
     await assertLeadOpenForQuotation(lead);
@@ -673,28 +959,58 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
     await assertLeadOpenForQuotation(lead);
   }
   const decision = req.body.decision;
+  const targetVersion = Number(req.body.version ?? quote.version);
+  const targetSnapshot = quotationVersion(quote, targetVersion);
+  if (!targetSnapshot) throw ApiError.notFound("Quotation version not found");
   const idempotencyKey = requireIdempotencyKey(req);
 
   if (quote.history.some((entry) => entry.idempotencyKey === idempotencyKey)) {
     return sendSuccess(res, serializedQuote(quote, Boolean(employee)));
   }
-  if (quote.approvalStatus !== "APPROVED") {
+  if (targetSnapshot.approvalStatus !== "APPROVED") {
     throw ApiError.conflict("Quotation must be internally approved before recording a customer decision");
   }
-  if (["ACCEPTED", "REJECTED"].includes(quote.status)) {
-    if (quote.customerDecisionStatus === decision) return sendSuccess(res, serializedQuote(quote, Boolean(employee)));
-    throw ApiError.conflict(`Customer decision is already finalized as ${quote.customerDecisionStatus}; start a new revision to change it`);
+  const priorDecision = (quote.customerDecisionHistory ?? []).find(
+    (item) => item.quotationVersion === targetVersion
+  );
+  if (priorDecision || targetSnapshot.customerDecision) {
+    if ((priorDecision?.outcome ?? targetSnapshot.customerDecision?.outcome) === decision) {
+      return sendSuccess(res, serializedQuote(quote, Boolean(employee)));
+    }
+    throw ApiError.conflict("A customer decision is already recorded for this quotation version");
   }
-  if (quote.status !== "SENT") {
-    throw ApiError.conflict(`Cannot record customer decision while quotation is in ${quote.status}; mark it sent first`);
+  const activeSent = activeSentQuotationVersion(quote);
+  if (
+    targetSnapshot.status !== "SENT" ||
+    !activeSent ||
+    activeSent.version !== targetVersion ||
+    new Date(targetSnapshot.validUntil).getTime() < Date.now()
+  ) {
+    throw ApiError.conflict("Customer response can only be recorded for the current, valid sent quotation version");
   }
 
   const now = new Date();
+  let decidedAt = now;
+  if (req.body.decidedAt) {
+    const parsedDecided = new Date(req.body.decidedAt);
+    if (Number.isNaN(parsedDecided.getTime())) {
+      throw ApiError.badRequest("Invalid customer decision date");
+    }
+    decidedAt = parsedDecided;
+  }
+  let parsedFollowUpDate;
+  if (req.body.followUpDate) {
+    parsedFollowUpDate = new Date(req.body.followUpDate);
+    if (Number.isNaN(parsedFollowUpDate.getTime())) {
+      throw ApiError.badRequest("Invalid next follow-up date");
+    }
+  }
   const evidenceType = req.body.evidenceType || "OTHER";
   const evidenceReference = req.body.evidenceReference?.trim() || "";
   const note = req.body.note?.trim() || "";
   const rejectionCategory = req.body.rejectionCategory?.trim() || "";
   const requestedChanges = req.body.requestedChanges?.trim() || "";
+  const negotiationRequired = Boolean(req.body.negotiationRequired);
   const verificationStatus =
     decision === "ACCEPTED"
       ? (employee ? "PENDING_VERIFICATION" : "VERIFIED")
@@ -704,10 +1020,12 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
     evidenceType,
     evidenceReference,
     note,
-    decidedAt: now,
+    negotiationRequired,
+    followUpDate: parsedFollowUpDate,
+    decidedAt,
     recordedBy: req.user._id,
     recordedByName: `${req.user.name ?? (employee ? "Employee" : "Admin")}${employee ? " (Employee report)" : ""}`,
-    quotationVersion: quote.version,
+    quotationVersion: targetVersion,
   };
 
   const targetStatus =
@@ -717,10 +1035,9 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
         ? "REJECTED"
         : "REVISION_REQUESTED";
 
-  const updated = await Quotation.findOneAndUpdate(
-    { _id: quote._id, version: quote.version, status: "SENT" },
-    {
-      $set: {
+  const isCurrentVersion = targetVersion === quote.version;
+  const setFields = isCurrentVersion
+    ? {
         status: targetStatus,
         customerDecisionStatus: decision,
         customerDecisionVerificationStatus: verificationStatus,
@@ -743,27 +1060,64 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
           changeRequestDetails: {
             requestedAmountPaise: req.body.requestedAmountPaise,
             requestedChanges: requestedChanges || note,
-            followUpDate: req.body.followUpDate ? new Date(req.body.followUpDate) : undefined,
+            followUpDate: parsedFollowUpDate,
           },
         } : {}),
-      },
-      ...(decision === "ACCEPTED" ? { $unset: { rejectionType: 1, rejectionCategory: 1, rejectionReason: 1 } } : {}),
-      $push: {
-        customerDecisionHistory: decisionRecord,
-        history: userHistory(req, `customer_${decision.toLowerCase()}`, quote.version, {
-          fromStatus: "SENT",
-          toStatus: targetStatus,
-          note: [
-            employee ? "Reported by employee" : "Verified by Admin",
-            rejectionCategory,
-            evidenceType,
-            evidenceReference,
-            requestedChanges || note,
-          ].filter(Boolean).join(" · "),
-          idempotencyKey,
-        }),
-      },
+      }
+    : {
+        "versions.$.status": targetStatus,
+        "versions.$.customerDecisionStatus": decision,
+        "versions.$.customerDecisionVerificationStatus": verificationStatus,
+        "versions.$.customerDecision": decisionRecord,
+        ...(!employee && decision === "ACCEPTED" ? {
+          "versions.$.customerDecisionVerifiedAt": now,
+          "versions.$.customerDecisionVerifiedBy": req.user._id,
+          "versions.$.customerDecisionVerifiedByName": req.user.name ?? "Master Admin",
+          "versions.$.customerDecisionVerificationNote": note,
+        } : {}),
+        ...(decision === "REJECTED" ? {
+          "versions.$.rejectionType": "CUSTOMER",
+          "versions.$.rejectionCategory": rejectionCategory,
+          "versions.$.rejectionReason": note || rejectionCategory || "Customer rejected quotation",
+        } : {}),
+      };
+  const update = {
+    $set: setFields,
+    $push: {
+      customerDecisionHistory: decisionRecord,
+      history: userHistory(req, `customer_${decision.toLowerCase()}`, targetVersion, {
+        fromStatus: "SENT",
+        toStatus: targetStatus,
+        note: [
+          employee ? "Reported by employee" : "Verified by Admin",
+          rejectionCategory,
+          evidenceType,
+          evidenceReference,
+          requestedChanges || note,
+        ].filter(Boolean).join(" · "),
+        idempotencyKey,
+      }),
     },
+  };
+  const filter = isCurrentVersion
+    ? { _id: quote._id, version: targetVersion, status: "SENT" }
+    : {
+        _id: quote._id,
+        version: quote.version,
+        sentAt: null,
+        versions: {
+          $elemMatch: {
+            version: targetVersion,
+            status: "SENT",
+            approvalStatus: "APPROVED",
+            validUntil: { $gte: now },
+            customerDecisionStatus: { $in: ["SENT", null] },
+          },
+        },
+      };
+  const updated = await Quotation.findOneAndUpdate(
+    filter,
+    update,
     { new: true, runValidators: true }
   );
 
@@ -806,18 +1160,24 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
           : decision === "REJECTED"
             ? "Customer rejected quotation"
             : "Customer requested quotation changes",
-      description: `${updated.quotationNumber} v${updated.version}${requestedChanges || note ? `: ${(requestedChanges || note).slice(0, 120)}` : ""}`,
+      description: `${updated.quotationNumber} v${targetVersion}${requestedChanges || note ? `: ${(requestedChanges || note).slice(0, 120)}` : ""}`,
       category: "Work",
       href: `/master-admin/quotations/${updated._id}`,
     });
   } else if (employeeId) {
     await notifyEmployeeOnce(employeeId, `quotation:${updated._id}:v${updated.version}:customer-${decision}`, {
       title: `Customer ${decision === "ACCEPTED" ? "accepted" : decision === "REJECTED" ? "rejected" : "requested changes on"} quotation`,
-      description: `${updated.quotationNumber} v${updated.version}${note ? `: ${note.slice(0, 120)}` : ""}`,
+      description: `${updated.quotationNumber} v${targetVersion}${note ? `: ${note.slice(0, 120)}` : ""}`,
       href: `/employee/quotations/${updated._id}`,
     });
   }
 
+  emitEvent("quotation:updated", {
+    id: String(updated._id),
+    leadId: updated.leadId ? String(updated.leadId) : undefined,
+    status: updated.status,
+    quotationVersion: targetVersion,
+  });
   return sendSuccess(res, serializedQuote(updated, Boolean(employee)));
 });
 
@@ -825,34 +1185,60 @@ export const recordCustomerDecision = asyncHandler(async (req, res) => {
 export const verifyCustomerDecision = asyncHandler(async (req, res) => {
   if (!isAdmin(req.user)) throw ApiError.forbidden("Only Admin or Master Admin can verify customer acceptance");
   const quote = await findQuote(req.params.id);
+  const targetVersion = Number(req.body.version ?? quote.version);
+  const targetSnapshot = acceptedQuotationVersion(quote, targetVersion);
+  if (!targetSnapshot) {
+    throw ApiError.conflict("Only a customer-accepted quotation version can be verified for Work Order assignment");
+  }
   const idempotencyKey = requireIdempotencyKey(req);
 
   if (quote.history.some((entry) => entry.idempotencyKey === idempotencyKey)) {
     return sendSuccess(res, serializedQuote(quote));
   }
-  if (quote.approvalStatus !== "APPROVED" || quote.status !== "ACCEPTED" || quote.customerDecisionStatus !== "ACCEPTED") {
-    throw ApiError.conflict("Only customer-accepted quotations can be verified for Work Order conversion");
-  }
-  if (quote.customerDecisionVerificationStatus === "VERIFIED") {
+  if (targetSnapshot.customerDecisionVerificationStatus === "VERIFIED") {
     return sendSuccess(res, serializedQuote(quote));
   }
 
   const now = new Date();
   const note = req.body.note?.trim() || "";
-  const evidenceReference = req.body.evidenceReference?.trim() || quote.customerDecision?.evidenceReference || "";
-  const updated = await Quotation.findOneAndUpdate(
-    { _id: quote._id, version: quote.version, status: "ACCEPTED" },
-    {
-      $set: {
+  const evidenceReference = req.body.evidenceReference?.trim() || targetSnapshot.customerDecision?.evidenceReference || "";
+  const isCurrentVersion = targetVersion === quote.version;
+  const setFields = isCurrentVersion
+    ? {
         customerDecisionVerificationStatus: "VERIFIED",
         customerDecisionVerifiedAt: now,
         customerDecisionVerifiedBy: req.user._id,
         customerDecisionVerifiedByName: req.user.name ?? "Master Admin",
         customerDecisionVerificationNote: note,
         ...(evidenceReference ? { "customerDecision.evidenceReference": evidenceReference } : {}),
-      },
+      }
+    : {
+        "versions.$.customerDecisionVerificationStatus": "VERIFIED",
+        "versions.$.customerDecisionVerifiedAt": now,
+        "versions.$.customerDecisionVerifiedBy": req.user._id,
+        "versions.$.customerDecisionVerifiedByName": req.user.name ?? "Master Admin",
+        "versions.$.customerDecisionVerificationNote": note,
+        ...(evidenceReference ? { "versions.$.customerDecision.evidenceReference": evidenceReference } : {}),
+      };
+  const updated = await Quotation.findOneAndUpdate(
+    isCurrentVersion
+      ? { _id: quote._id, version: targetVersion, status: "ACCEPTED", customerDecisionStatus: "ACCEPTED" }
+      : {
+          _id: quote._id,
+          version: quote.version,
+          versions: {
+            $elemMatch: {
+              version: targetVersion,
+              status: "ACCEPTED",
+              customerDecisionStatus: "ACCEPTED",
+              customerDecisionVerificationStatus: "PENDING_VERIFICATION",
+            },
+          },
+        },
+    {
+      $set: setFields,
       $push: {
-        history: userHistory(req, "customer_acceptance_verified", quote.version, {
+        history: userHistory(req, "customer_acceptance_verified", targetVersion, {
           fromStatus: "ACCEPTED",
           toStatus: "ACCEPTED",
           note: [evidenceReference, note].filter(Boolean).join(" · ") || "Verified by Master Admin",
@@ -884,51 +1270,67 @@ export const verifyCustomerDecision = asyncHandler(async (req, res) => {
   if (employeeId) {
     await notifyEmployeeOnce(employeeId, `quotation:${updated._id}:v${updated.version}:verified`, {
       title: "Customer acceptance verified",
-      description: `${updated.quotationNumber} v${updated.version} is confirmed and ready for Work Order conversion.`,
+      description: `${updated.quotationNumber} v${targetVersion} is confirmed and ready for Work Order assignment.`,
       href: `/employee/quotations/${updated._id}`,
     });
   }
-  return sendSuccess(res, serializedQuote(updated));
+  emitEvent("quotation:updated", {
+    id: String(updated._id),
+    leadId: updated.leadId ? String(updated.leadId) : undefined,
+    status: updated.status,
+    customerDecisionVerificationStatus: updated.customerDecisionVerificationStatus,
+    quotationVersion: targetVersion,
+  });
+  const verifiedJson = await attachConvertedWorkSummary(serializedQuote(updated));
+  return sendSuccess(res, verifiedJson);
 });
 
 /** POST /api/quotations/:id/convert-to-work — converts an internally approved & customer-accepted quote to a Work Order. */
 export const convertQuotationToWork = asyncHandler(async (req, res) => {
-  if (!isAdmin(req.user)) throw ApiError.forbidden("Only Admin or Master Admin can convert quotations to Work Orders");
+  if (!isMasterAdmin(req.user)) throw ApiError.forbidden("Only Master Admin can convert quotations to Work Orders");
   const idempotencyKey = requireIdempotencyKey(req);
   const quote = await findQuote(req.params.id);
-
+  const targetVersion = Number(req.body.version ?? quote.version);
+  const acceptedVersion = acceptedQuotationVersion(quote, targetVersion);
+  if (!acceptedVersion) {
+    throw ApiError.conflict("Work can only be assigned from the exact customer-accepted quotation version");
+  }
+  if (acceptedVersion.customerDecisionVerificationStatus !== "VERIFIED") {
+    throw ApiError.conflict("Master Admin must confirm customer acceptance before assigning Work");
+  }
+  const grandTotalPaise = Number(acceptedVersion.totals?.grandTotalPaise || 0);
+  const initialMilestone = getInitialMilestone(acceptedVersion, grandTotalPaise, req.body);
+  const isCurrentVersion = targetVersion === quote.version;
+  const targetWorkId = acceptedVersion.convertedWorkId;
   const existingConversion = quote.history.some(
     (entry) =>
       entry.action === "converted_to_work" &&
-      entry.version === quote.version &&
+      entry.version === targetVersion &&
       entry.idempotencyKey === idempotencyKey
   );
-  if (quote.convertedWorkId) {
+  if (targetWorkId) {
     if (existingConversion) {
-      const existingWork = await Work.findById(quote.convertedWorkId);
+      const existingWork = await Work.findById(targetWorkId);
+      if (existingWork) {
+        await ensureQuotationPaymentMilestone({
+          work: existingWork,
+          quote,
+          version: targetVersion,
+          actor: req.user,
+          initialMilestone,
+          totalPaise: grandTotalPaise,
+        });
+      }
+      const quoteData = await attachConvertedWorkSummary(serializedQuote(quote));
       return sendSuccess(res, {
-        work: existingWork ? existingWork.toJSON() : { id: String(quote.convertedWorkId), code: quote.convertedWorkCode },
-        quotation: serializedQuote(quote),
-        workRoute: `/master-admin/work/${quote.convertedWorkId}`,
+        work: existingWork ? existingWork.toJSON() : { id: String(targetWorkId), code: acceptedVersion.convertedWorkCode },
+        quotation: quoteData,
+        workRoute: `/master-admin/work/${targetWorkId}`,
       });
     }
     throw ApiError.conflict(
-      `Quotation ${quote.quotationNumber} v${quote.version} has already been converted to Work Order ${quote.convertedWorkCode || quote.convertedWorkId}`
+      `Quotation ${quote.quotationNumber} v${targetVersion} has already been converted to Work Order ${acceptedVersion.convertedWorkCode || targetWorkId}`
     );
-  }
-
-  if (quote.approvalStatus !== "APPROVED") {
-    throw ApiError.conflict("Quotation must be internally approved before converting to a Work Order");
-  }
-  if (
-    quote.status !== "ACCEPTED" ||
-    quote.customerDecisionStatus !== "ACCEPTED" ||
-    quote.customerDecision?.outcome !== "ACCEPTED"
-  ) {
-    throw ApiError.conflict("Customer acceptance must be recorded before converting a quotation to a Work Order");
-  }
-  if (quote.customerDecisionVerificationStatus === "PENDING_VERIFICATION") {
-    throw ApiError.conflict("Master Admin must confirm customer acceptance before converting this quotation to a Work Order");
   }
   if (quote.leadId) {
     const leadState = await Lead.findById(quote.leadId).select("dealStatus");
@@ -936,8 +1338,20 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
       throw ApiError.conflict("Cannot convert a quotation belonging to a closed-lost deal");
     }
   }
-  if (!Array.isArray(quote.lineItems) || quote.lineItems.length === 0) {
+  if (!Array.isArray(acceptedVersion.lineItems) || acceptedVersion.lineItems.length === 0) {
     throw ApiError.unprocessable("Quotation must have at least one service line item to convert to Work Order");
+  }
+
+  const parsedDeadline = new Date(req.body.deadline);
+  if (Number.isNaN(parsedDeadline.getTime())) {
+    throw ApiError.badRequest("A valid target deadline is required");
+  }
+  const parsedStart = req.body.startDate ? new Date(req.body.startDate) : new Date();
+  if (Number.isNaN(parsedStart.getTime())) {
+    throw ApiError.badRequest("Invalid start date");
+  }
+  if (parsedDeadline < parsedStart) {
+    throw ApiError.badRequest("Target deadline cannot be earlier than the start date");
   }
 
   const client = quote.clientId ? await Client.findById(quote.clientId) : null;
@@ -945,8 +1359,11 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
     throw ApiError.unprocessable("Complete client details (name and phone) are required before converting to Work Order");
   }
 
-  const execEmployee = req.body.employeeId ? await Employee.findById(req.body.employeeId) : null;
-  if (req.body.employeeId && (!execEmployee || !execEmployee.isActive)) {
+  if (!req.body.employeeId) {
+    throw ApiError.badRequest("An active Execution Employee must be selected");
+  }
+  const execEmployee = await Employee.findById(req.body.employeeId);
+  if (!execEmployee || !execEmployee.isActive) {
     throw ApiError.badRequest("Selected execution employee was not found or is deactivated");
   }
 
@@ -960,36 +1377,41 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
   const actor = req.user?.name ?? "Admin";
   const now = new Date();
 
-  const defaultScope = quote.lineItems
+  const defaultScope = acceptedVersion.lineItems
     .map((item) => `${item.serviceName}${item.description ? `: ${item.description}` : ""}`)
     .join("\n")
     .slice(0, 5000);
   const serviceSummary = req.body.service?.trim()
-    || quote.lineItems.map((item) => item.serviceName).filter(Boolean).join(", ").slice(0, 150)
+    || acceptedVersion.lineItems.map((item) => item.serviceName).filter(Boolean).join(", ").slice(0, 150)
     || lead?.service
     || "Agency Service";
+
+  const extraNotes = [
+    req.body.estimatedTimeline?.trim() ? `Timeline: ${req.body.estimatedTimeline.trim()}` : "",
+    req.body.notes?.trim() || "",
+  ].filter(Boolean).join("\n");
 
   const workPayload = {
     leadId: lead?._id ?? quote.leadId ?? undefined,
     quotationId: quote._id,
     quotationNumber: quote.quotationNumber,
-    quotationVersion: quote.version,
-    acceptedAmountPaise: quote.totals.grandTotalPaise,
+    quotationVersion: targetVersion,
+    acceptedAmountPaise: acceptedVersion.totals.grandTotalPaise,
     salesEmployeeId,
     clientId: client._id,
     clientName: client.company || client.name,
-    employeeId: execEmployee?._id,
+    employeeId: execEmployee._id,
     projectId: project?._id,
     teamDepartment: req.body.teamDepartment?.trim() || execEmployee?.department || "",
     title: req.body.title,
-    description: req.body.description?.trim() || req.body.notes?.trim() || defaultScope,
-    scope: req.body.scope?.trim() || quote.scopeOfWork || defaultScope,
-    deliverables: req.body.deliverables?.trim() || quote.deliverables || "",
+    description: req.body.description?.trim() || extraNotes || defaultScope,
+    scope: req.body.scope?.trim() || acceptedVersion.scopeOfWork || defaultScope,
+    deliverables: req.body.deliverables?.trim() || acceptedVersion.deliverables || "",
     service: serviceSummary,
     priority: req.body.priority ?? lead?.priority ?? "MEDIUM",
-    startDate: req.body.startDate ? new Date(req.body.startDate) : now,
-    deadline: new Date(req.body.deadline),
-    status: execEmployee ? "ASSIGNED" : "UNASSIGNED",
+    startDate: parsedStart,
+    deadline: parsedDeadline,
+    status: "ASSIGNED",
   };
 
   let createdWork = null;
@@ -997,29 +1419,53 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
 
   async function runConversion(session = null) {
     const workDoc = new Work(workPayload);
-    workDoc.log("Work Order Created from Quotation", actor, `Converted from ${quote.quotationNumber} v${quote.version}`);
+    workDoc.log("Work Order Created from Quotation", actor, `Converted from ${quote.quotationNumber} v${targetVersion}`);
     if (execEmployee) workDoc.log(`Execution assigned to ${execEmployee.name}`, actor);
     await workDoc.save(session ? { session } : undefined);
     createdWork = workDoc;
 
     const quoteUpdateOpts = { new: true, runValidators: true, ...(session ? { session } : {}) };
     claimedQuote = await Quotation.findOneAndUpdate(
-      {
-        _id: quote._id,
-        version: quote.version,
-        status: "ACCEPTED",
-        $or: [{ convertedWorkId: { $exists: false } }, { convertedWorkId: null }],
-      },
+      isCurrentVersion
+        ? {
+            _id: quote._id,
+            version: targetVersion,
+            status: "ACCEPTED",
+            customerDecisionStatus: "ACCEPTED",
+            customerDecisionVerificationStatus: "VERIFIED",
+            convertedWorkId: null,
+          }
+        : {
+            _id: quote._id,
+            version: quote.version,
+            versions: {
+              $elemMatch: {
+                version: targetVersion,
+                status: "ACCEPTED",
+                customerDecisionStatus: "ACCEPTED",
+                customerDecisionVerificationStatus: "VERIFIED",
+                convertedWorkId: null,
+              },
+            },
+          },
       {
         $set: {
-          convertedWorkId: workDoc._id,
-          convertedWorkCode: workDoc.code,
-          convertedAt: now,
-          convertedBy: req.user._id,
-          convertedByName: actor,
+          ...(isCurrentVersion
+            ? {
+                convertedWorkId: workDoc._id,
+                convertedWorkCode: workDoc.code,
+                convertedAt: now,
+                convertedBy: req.user._id,
+                convertedByName: actor,
+              }
+            : {
+                "versions.$.convertedWorkId": workDoc._id,
+                "versions.$.convertedWorkCode": workDoc.code,
+                "versions.$.convertedAt": now,
+              }),
         },
         $push: {
-          history: userHistory(req, "converted_to_work", quote.version, {
+          history: userHistory(req, "converted_to_work", targetVersion, {
             fromStatus: "ACCEPTED",
             toStatus: "ACCEPTED",
             note: `Converted to Work Order ${workDoc.code}`,
@@ -1072,14 +1518,15 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
     if (err?.code === 11000) {
       const latestQuote = await Quotation.findById(quote._id);
       const replay = latestQuote?.history.some(
-        (e) => e.action === "converted_to_work" && e.version === quote.version && e.idempotencyKey === idempotencyKey
+        (e) => e.action === "converted_to_work" && e.version === targetVersion && e.idempotencyKey === idempotencyKey
       );
-      if (replay && latestQuote?.convertedWorkId) {
-        const replayWork = await Work.findById(latestQuote.convertedWorkId);
+      const latestVersion = latestQuote ? quotationVersion(latestQuote, targetVersion) : null;
+      if (replay && latestVersion?.convertedWorkId) {
+        const replayWork = await Work.findById(latestVersion.convertedWorkId);
         return sendSuccess(res, {
-          work: replayWork ? replayWork.toJSON() : { id: String(latestQuote.convertedWorkId), code: latestQuote.convertedWorkCode },
+          work: replayWork ? replayWork.toJSON() : { id: String(latestVersion.convertedWorkId), code: latestVersion.convertedWorkCode },
           quotation: serializedQuote(latestQuote),
-          workRoute: `/master-admin/work/${latestQuote.convertedWorkId}`,
+          workRoute: `/master-admin/work/${latestVersion.convertedWorkId}`,
         });
       }
       throw ApiError.conflict("This quotation version has already been converted to a Work Order");
@@ -1097,7 +1544,7 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
   await Promise.all([
     notifyOnce(`work:${createdWork._id}:converted`, {
       title: "Quotation converted to Work Order",
-      description: `${quote.quotationNumber} v${quote.version} → ${createdWork.code}`,
+      description: `${quote.quotationNumber} v${targetVersion} → ${createdWork.code}`,
       category: "Work",
       href: `/master-admin/work/${createdWork.code}`,
     }),
@@ -1111,54 +1558,25 @@ export const convertQuotationToWork = asyncHandler(async (req, res) => {
   ]);
   upsertWorkConversation(createdWork, req.user?._id).catch(() => {});
 
-  // Provision initial payment milestone automatically if quote defines an advance or total
-  const grandTotalPaise = claimedQuote?.totals?.grandTotalPaise || createdWork.acceptedAmountPaise || 0;
-  if (grandTotalPaise > 0) {
-    let initialDuePaise = grandTotalPaise;
-    let milestoneLabel = "Full Project Payment";
-    if (claimedQuote.advancePaymentType === "PERCENTAGE" && claimedQuote.advancePaymentValue > 0) {
-      initialDuePaise = Math.round((grandTotalPaise * claimedQuote.advancePaymentValue) / 100);
-      milestoneLabel = `${claimedQuote.advancePaymentValue}% Advance Payment`;
-    } else if (claimedQuote.advancePaymentType === "FIXED_INR" && claimedQuote.advancePaymentValue > 0) {
-      initialDuePaise = Math.min(grandTotalPaise, Math.round(claimedQuote.advancePaymentValue * 100));
-      milestoneLabel = "Advance Payment";
-    }
-    const existingPmt = await PaymentRecord.exists({ workId: createdWork._id });
-    if (!existingPmt && initialDuePaise > 0) {
-      await PaymentRecord.create({
-        workId: createdWork._id,
-        workCode: createdWork.code,
-        quotationId: claimedQuote._id,
-        quotationNumber: claimedQuote.quotationNumber,
-        leadId: createdWork.leadId,
-        clientId: client._id,
-        clientName: createdWork.clientName,
-        salesEmployeeId: createdWork.salesEmployeeId,
-        executionEmployeeId: createdWork.employeeId,
-        approvedTotalPaise: grandTotalPaise,
-        paymentMilestone: milestoneLabel,
-        amountDuePaise: initialDuePaise,
-        dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        status: "UNPAID",
-        notes: claimedQuote.paymentMilestones || "",
-        auditHistory: [
-          {
-            action: "AUTO_CREATED_FROM_CONVERSION",
-            actorId: req.user._id,
-            actorName: req.user.name || "Master Admin",
-            amountPaise: initialDuePaise,
-            note: `Generated on conversion from ${claimedQuote.quotationNumber} v${claimedQuote.version}`,
-          },
-        ],
-      }).catch(() => {});
-    }
-  }
+  await ensureQuotationPaymentMilestone({
+    work: createdWork,
+    quote: claimedQuote,
+    version: targetVersion,
+    actor: req.user,
+    initialMilestone,
+    totalPaise: grandTotalPaise,
+  });
 
   emitEvent("work:new", createdWork.toJSON());
+  emitEvent("quotation:updated", { id: String(claimedQuote._id), convertedWorkId: String(createdWork._id) });
+  if (lead) {
+    emitEvent("lead:updated", { id: String(lead._id), dealStatus: "WON" });
+  }
 
+  const enrichedQuote = await attachConvertedWorkSummary(serializedQuote(claimedQuote));
   return sendCreated(res, {
     work: createdWork.toJSON(),
-    quotation: serializedQuote(claimedQuote),
+    quotation: enrichedQuote,
     workRoute: `/master-admin/work/${createdWork.id}`,
   });
 });
@@ -1260,10 +1678,14 @@ export const startQuotationRevision = asyncHandler(async (req, res) => {
 export const getQuotationPdf = asyncHandler(async (req, res) => {
   const quote = await findQuote(req.params.id);
   await assertQuoteAccess(req, quote);
-  const requestedVersion = q(req).version;
-  const snapshot = requestedVersion && requestedVersion !== quote.version
-    ? quote.versions.find((item) => item.version === requestedVersion)
-    : currentVersionSnapshot(quote);
+  const rawVersion = q(req).version;
+  const requestedVersion = rawVersion === undefined ? quote.version : Number(rawVersion);
+  if (!Number.isInteger(requestedVersion) || requestedVersion < 1 || requestedVersion > quote.version) {
+    throw ApiError.notFound("Quotation version not found");
+  }
+  const snapshot = requestedVersion === quote.version
+    ? currentVersionSnapshot(quote)
+    : quote.versions.find((item) => item.version === requestedVersion);
   if (!snapshot) throw ApiError.notFound("Quotation version not found");
   if (
     snapshot.approvalStatus !== "APPROVED" ||

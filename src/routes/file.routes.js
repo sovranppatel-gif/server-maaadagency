@@ -3,11 +3,16 @@ import * as ctrl from "../controllers/file.controller.js";
 import { protect, authorize } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { upload } from "../middleware/upload.js";
-import { fileSchemas, idParam } from "../validators/index.js";
+import { fileSchemas, idParam, workIdParam } from "../validators/index.js";
 
 const router = Router();
 
-router.use(protect, authorize("ADMIN"));
+router.use(protect);
+
+router.post("/work/:workId", upload.array("files", 10), validate({ params: workIdParam }), ctrl.uploadWorkFiles);
+router.get("/:id/download", validate({ params: idParam }), ctrl.downloadFile);
+
+router.use(authorize("ADMIN"));
 
 router.get("/", validate({ query: fileSchemas.list }), ctrl.listFiles);
 router.get("/stats", ctrl.fileStats);

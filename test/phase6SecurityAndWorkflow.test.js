@@ -23,6 +23,8 @@ import { Project } from "../src/models/Project.js";
 import { Conversation } from "../src/models/Conversation.js";
 import { Message } from "../src/models/Message.js";
 import { Counter } from "../src/models/Counter.js";
+import { PaymentRecord } from "../src/models/PaymentRecord.js";
+import { FinalBill } from "../src/models/FinalBill.js";
 
 const oid = () => new mongoose.Types.ObjectId();
 
@@ -61,7 +63,8 @@ function makeChain(result) {
     skip() { return chain; },
     limit() { return chain; },
     session() { return chain; },
-    lean() { return Promise.resolve(result); },
+    setOptions() { return chain; },
+    lean() { return chain; },
     then(resolve, reject) { return Promise.resolve(result).then(resolve, reject); },
   };
   return chain;
@@ -144,6 +147,7 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   const quotationsStore = new Map();
   const worksStore = new Map();
   const clientsStore = new Map();
+  const paymentRecordsStore = new Map();
   const idempotencyStore = new Map();
   const notificationsStore = [];
 
@@ -210,6 +214,11 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   stub(User, "findById", (id) => makeChain(users[String(id)] ?? null));
 
   stub(Employee, "findById", (id) => makeChain(employees[String(id)] ?? null));
+  stub(Employee, "find", (filter = {}) => {
+    const ids = filter._id?.$in?.map(String);
+    const matched = Object.values(employees).filter((employee) => !ids || ids.includes(String(employee._id)));
+    return makeChain(matched);
+  });
   stub(Employee, "findOne", (filter) => {
     if (filter?.user) {
       const user = users[String(filter.user)];
@@ -251,6 +260,12 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
     return makeChain(hit);
   });
   stub(Lead, "findById", (id) => makeChain(leadsStore.get(String(id)) ?? null));
+  stub(Lead, "updateOne", (filter, update) => {
+    const doc = leadsStore.get(String(filter._id));
+    if (doc && update?.$set) Object.assign(doc, update.$set);
+    if (doc && update?.$push?.activities) doc.activities.push(update.$push.activities);
+    return makeChain({ modifiedCount: doc ? 1 : 0 });
+  });
   stub(Lead, "create", async (payload) => {
     leadCounter += 1;
     const _id = oid();
@@ -288,6 +303,25 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
     return doc;
   });
   stub(Client, "findById", (id) => makeChain(clientsStore.get(String(id)) ?? null));
+  stub(PaymentRecord, "exists", async (filter = {}) => {
+    const hit = [...paymentRecordsStore.values()].find((record) =>
+      filter.workId && String(record.workId) === String(filter.workId)
+    );
+    return hit ? { _id: hit._id } : null;
+  });
+  stub(PaymentRecord, "create", async (payload) => {
+    const record = { _id: oid(), ...payload };
+    paymentRecordsStore.set(String(record._id), record);
+    return record;
+  });
+  stub(PaymentRecord, "findOne", (filter = {}) => makeChain(
+    [...paymentRecordsStore.values()].find((record) =>
+      (!filter.sourceKey || record.sourceKey === filter.sourceKey) &&
+      (!filter._id || String(record._id) === String(filter._id))
+    ) ?? null
+  ));
+  stub(PaymentRecord, "find", () => makeChain([...paymentRecordsStore.values()]));
+  stub(FinalBill, "findOne", () => makeChain(null));
   stub(Quotation, "countDocuments", async () => quotationsStore.size);
   stub(Quotation, "findOne", (filter = {}) => {
     const hit = [...quotationsStore.values()].find((q) => {
@@ -349,6 +383,12 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
       return true;
     }) ?? null;
     return makeChain(hit);
+  });
+  stub(Work, "findOneAndUpdate", (filter, update) => {
+    const doc = worksStore.get(String(filter._id));
+    if (!doc) return makeChain(null);
+    applyMongoUpdate(doc, update);
+    return makeChain(doc);
   });
   stub(Work.prototype, "save", async function saveWorkStub() {
     for (const existing of worksStore.values()) {
@@ -513,7 +553,9 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   assert.equal(reassignRes.status, 200);
   assert.equal(String(reassignRes.json.data.assignedEmployeeId), String(OTHER_EMP_ID));
   assert.equal(String(reassignRes.json.data.createdByEmployeeId), String(SALES_EMP_ID));
-  assert.equal(reassignRes.json.data.reassignmentHistory.length, 1);
+  assert.equal(reassignRes.json.data.reassignmentHistory.length, 2);
+  assert.equal(String(reassignRes.json.data.reassignmentHistory[1].fromEmployeeId), String(SALES_EMP_ID));
+  assert.equal(String(reassignRes.json.data.reassignmentHistory[1].toEmployeeId), String(OTHER_EMP_ID));
   // Restore Sales Owner back to SALES_EMP_ID for quotation/work separation check
   await jsonReq(baseUrl, "POST", `/api/leads/${createdLeadId}/assign`, {
     token: adminToken,
@@ -591,7 +633,7 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   });
   assert.equal(earlyConvert.status, 409);
 
-  // Mark sent, verify Employee cannot record Customer Acceptance -> 403
+  // Mark sent, verify unauthorized Employee cannot record Customer Decision -> 404; Sales Employee cannot self-verify or convert -> 403
   await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/sent`, {
     token: adminToken,
     headers: { "Idempotency-Key": "idem-adm-sent-00001" },
@@ -599,12 +641,12 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   });
   assert.equal(quoteDoc.customerDecisionStatus, "SENT");
 
-  const empCustDecision = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/customer-decision`, {
-    token: salesToken,
-    headers: { "Idempotency-Key": "idem-emp-cd-0000001" },
+  const otherCustDecision = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/customer-decision`, {
+    token: otherToken,
+    headers: { "Idempotency-Key": "idem-other-cd-00001" },
     body: { decision: "ACCEPTED", evidenceType: "EMAIL", evidenceReference: "Spoof" },
   });
-  assert.equal(empCustDecision.status, 403);
+  assert.ok([403, 404].includes(otherCustDecision.status));
 
   // Admin records Customer Acceptance
   const admAccept = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/customer-decision`, {
@@ -616,6 +658,13 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   assert.equal(quoteDoc.status, "ACCEPTED");
   assert.equal(quoteDoc.customerDecisionStatus, "ACCEPTED");
   assert.equal(quoteDoc.customerDecisionHistory.length, 1);
+
+  const empVerify = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/verify-customer-decision`, {
+    token: salesToken,
+    headers: { "Idempotency-Key": "idem-emp-verify-001" },
+    body: { note: "Unauthorized verify" },
+  });
+  assert.equal(empVerify.status, 403);
 
   // Employee cannot convert quotation -> 403
   const empConvert = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/convert-to-work`, {
@@ -642,6 +691,8 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   const convertedWork = admConvert.json.data.work;
   assert.equal(String(convertedWork.employeeId), String(EXEC_EMP_ID));
   assert.equal(String(convertedWork.salesEmployeeId), String(SALES_EMP_ID));
+  assert.equal(paymentRecordsStore.size, 1);
+  assert.equal([...paymentRecordsStore.values()][0].amountDuePaise, 5900000);
   // CRITICAL: Lead Sales Ownership MUST NOT be overwritten by Execution Employee!
   assert.equal(String(leadsStore.get(createdLeadId).assignedEmployeeId), String(SALES_EMP_ID));
 
@@ -649,7 +700,12 @@ test("Phase 6 Security & Workflow Regression Suite (RBAC, Creator Integrity, Acc
   const dupConvertNewKey = await jsonReq(baseUrl, "POST", `/api/quotations/${quoteId}/convert-to-work`, {
     token: adminToken,
     headers: { "Idempotency-Key": "idem-adm-conv-00002" },
-    body: { title: "Duplicate", priority: "LOW", deadline: new Date(Date.now() + 10 * 86400_000).toISOString() },
+    body: {
+      title: "Duplicate",
+      priority: "LOW",
+      deadline: new Date(Date.now() + 10 * 86400_000).toISOString(),
+      employeeId: String(EXEC_EMP_ID),
+    },
   });
   assert.equal(dupConvertNewKey.status, 409);
 

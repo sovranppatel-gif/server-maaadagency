@@ -14,6 +14,7 @@ import { sanitizeRequest } from "./middleware/sanitize.js";
 import { apiLimiter } from "./middleware/rateLimit.js";
 import { dbHealthMiddleware } from "./middleware/dbHealth.js";
 import { connectDB } from "./config/db.js";
+import { FileAsset } from "./models/FileAsset.js";
 
 export function createApp() {
   const app = express();
@@ -63,6 +64,14 @@ export function createApp() {
   );
 
   // Uploaded assets. Static, non-executable, served read-only.
+  app.use("/uploads", async (req, res, next) => {
+    const storedName = path.basename(req.path);
+    const file = await FileAsset.findOne({ storedName }).select("workId isPublic").lean();
+    if (file?.workId && file.isPublic !== true) {
+      return res.status(404).json({ success: false, message: "File not found" });
+    }
+    return next();
+  });
   app.use(
     "/uploads",
     express.static(path.resolve(process.cwd(), env.uploadDir), {

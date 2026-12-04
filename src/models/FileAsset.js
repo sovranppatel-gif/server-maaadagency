@@ -18,6 +18,10 @@ const fileAssetSchema = new mongoose.Schema(
     projectId: { type: mongoose.Schema.Types.ObjectId, ref: "Project" },
     projectName: String,
     workId: { type: mongoose.Schema.Types.ObjectId, ref: "Work" },
+    workCode: { type: String, trim: true, index: true },
+    submissionVersion: { type: Number, min: 1 },
+    isPublic: { type: Boolean, default: false, index: true },
+    purpose: { type: String, enum: ["PAYMENT_PROOF"] },
 
     uploadedBy: { type: String, default: "Admin" },
     uploadedById: { type: mongoose.Schema.Types.ObjectId, ref: "User" },

@@ -17,6 +17,7 @@ const ALLOWED_MIME = new Set([
   "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "text/plain", "text/csv",
+  "video/mp4", "video/webm", "video/quicktime",
 ]);
 
 const storage = multer.diskStorage({

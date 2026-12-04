@@ -14,6 +14,8 @@ import { notifyEmployee, notifyWork } from "../services/notification.service.js"
 import { emitEvent } from "../config/socket.js";
 import { enqueueEmailJob } from "../services/emailQueue.service.js";
 import { upsertWorkConversation } from "../services/firebaseChat.service.js";
+import { FileAsset } from "../models/FileAsset.js";
+import { getWorkFinancialContext } from "../services/paymentSchedule.service.js";
 
 async function dispatchWorkAutomationEmail({ work, templateKey, assigneeName = "", customMessage = "", idempotencyKey }) {
   try {
@@ -125,7 +127,7 @@ export const listWorks = asyncHandler(async (req, res) => {
   const [items, total] = await Promise.all([
     Work.find(filter)
       .select(req.user.role === "EMPLOYEE"
-        ? "-activity -attachments -revisionHistory -employeeReport -acceptedAmountPaise"
+      ? "-activity -attachments -revisionHistory -employeeReport -acceptedAmountPaise -manualContractAmountPaise -financialScheduledPaise -financialScheduleRevision"
         : "-activity -attachments -revisionHistory -employeeReport")
       .sort(sort)
       .skip(skip)
@@ -185,15 +187,39 @@ export const getWork = asyncHandler(async (req, res) => {
   const work = await Work.findOne(byIdOrCode(req.params.id));
   if (!work) throw ApiError.notFound("Work not found");
   assertEmployeeOwnsWork(req.user, work);
-  const project = work.projectId
-    ? await Project.findById(work.projectId).select("name code").lean()
-    : null;
+  const [project, lead, client, assignee, salesEmp] = await Promise.all([
+    work.projectId ? Project.findById(work.projectId).select("name code").lean() : null,
+    work.leadId ? Lead.findById(work.leadId).select("code").lean() : null,
+    work.clientId ? Client.findById(work.clientId).select("name company phone phoneDisplay email").lean() : null,
+    work.employeeId ? Employee.findById(work.employeeId).select("name role code").lean() : null,
+    work.salesEmployeeId ? Employee.findById(work.salesEmployeeId).select("name code").lean() : null,
+  ]);
   const result = work.toJSON();
   if (project) {
     result.project = { id: String(project._id), name: project.name, code: project.code };
   }
+  if (lead?.code) result.leadCode = lead.code;
+  if (client) {
+    result.clientDetails = {
+      id: String(client._id),
+      name: client.name,
+      company: client.company || "",
+      phone: client.phoneDisplay || client.phone || "",
+      email: client.email || "",
+    };
+  }
+  if (assignee) {
+    result.assignedEmployeeName = assignee.name;
+    result.assignedEmployeeRole = assignee.role;
+  }
+  if (salesEmp) {
+    result.salesEmployeeName = salesEmp.name;
+  }
   if (req.user?.role === "EMPLOYEE") {
     delete result.acceptedAmountPaise;
+    delete result.manualContractAmountPaise;
+    delete result.financialScheduledPaise;
+    delete result.financialScheduleRevision;
     const hideAttachmentUrls = (attachments = []) => attachments.map((attachment) => {
       const metadata = { ...attachment };
       delete metadata.url;
@@ -215,7 +241,7 @@ export const getWork = asyncHandler(async (req, res) => {
 
 /** POST /api/works */
 export const createWork = asyncHandler(async (req, res) => {
-  const { clientId, employeeId, leadId, deadline, startDate, ...rest } = req.body;
+  const { clientId, employeeId, leadId, deadline, startDate, manualContractAmountPaise, ...rest } = req.body;
 
   const client = await Client.findById(clientId);
   if (!client) throw ApiError.badRequest("Client not found");
@@ -234,9 +260,15 @@ export const createWork = asyncHandler(async (req, res) => {
     leadId: lead?._id ?? leadId ?? undefined,
     salesEmployeeId: lead?.assignedEmployeeId ?? undefined,
     employeeId: employee?._id,
+    manualContractAmountPaise,
+    manualContractApprovedBy: manualContractAmountPaise ? req.user._id : undefined,
+    manualContractApprovedAt: manualContractAmountPaise ? new Date() : undefined,
+    manualContractApprovedByName: manualContractAmountPaise ? actor : "",
     startDate: startDate ? new Date(startDate) : undefined,
     deadline: new Date(deadline),
     status: employee ? "ASSIGNED" : "UNASSIGNED",
+    assignedByName: employee ? actor : "",
+    assignedAt: employee ? new Date() : undefined,
   });
 
   work.log("Work Created", actor);
@@ -278,7 +310,46 @@ export const updateWork = asyncHandler(async (req, res) => {
   const work = await Work.findOne(byIdOrCode(req.params.id));
   if (!work) throw ApiError.notFound("Work not found");
 
-  Object.assign(work, req.body, req.body.deadline ? { deadline: new Date(req.body.deadline) } : {});
+  const { manualContractAmountPaise, ...updates } = req.body;
+  if (manualContractAmountPaise !== undefined) {
+    if (work.quotationId || Number(work.acceptedAmountPaise || 0) > 0) {
+      throw ApiError.conflict("Quotation-linked work must retain its accepted quotation value");
+    }
+    const financials = await getWorkFinancialContext(work);
+    const scheduledPaise = Number.isSafeInteger(work.financialScheduledPaise)
+      ? work.financialScheduledPaise
+      : financials.totalMilestonesDuePaise;
+    if (manualContractAmountPaise < scheduledPaise) {
+      throw ApiError.conflict("Approved contract value cannot be lower than scheduled payment milestones");
+    }
+    const revisionFilter = work.financialScheduleRevision == null
+      ? { financialScheduleRevision: { $exists: false } }
+      : { financialScheduleRevision: work.financialScheduleRevision };
+    const scheduledFilter = work.financialScheduledPaise == null
+      ? { financialScheduledPaise: { $exists: false } }
+      : { financialScheduledPaise: work.financialScheduledPaise };
+    const updatedFinancialWork = await Work.findOneAndUpdate(
+      { _id: work._id, $and: [revisionFilter, scheduledFilter] },
+      {
+        $set: {
+          manualContractAmountPaise,
+          manualContractApprovedBy: req.user._id,
+          manualContractApprovedAt: new Date(),
+          manualContractApprovedByName: req.user.name || "Master Admin",
+        },
+        $inc: { financialScheduleRevision: 1 },
+      },
+      { new: true, runValidators: true }
+    );
+    if (!updatedFinancialWork) {
+      throw ApiError.conflict("Financial contract changed concurrently; reload and retry");
+    }
+    work.manualContractAmountPaise = manualContractAmountPaise;
+    work.manualContractApprovedBy = req.user._id;
+    work.manualContractApprovedAt = new Date();
+    work.manualContractApprovedByName = req.user.name || "Master Admin";
+  }
+  Object.assign(work, updates, updates.deadline ? { deadline: new Date(updates.deadline) } : {});
   work.log("Work updated", req.user?.name ?? "Admin");
   await work.save();
 
@@ -300,10 +371,26 @@ export const assignWork = asyncHandler(async (req, res) => {
   const assignmentChanged = String(previousEmployeeId ?? "") !== String(employee._id);
   if (!assignmentChanged) return sendSuccess(res, work.toJSON());
 
-  work.employeeId = employee._id;
-  if (work.status === "UNASSIGNED") work.status = "ASSIGNED";
-  work.log(previousEmployeeId ? `Reassigned to ${employee.name}` : `Assigned to ${employee.name}`, req.user?.name ?? "Admin");
-  await work.save();
+  const nextStatus = work.status === "UNASSIGNED" ? "ASSIGNED" : work.status;
+  const activityEntry = {
+    label: previousEmployeeId ? `Reassigned to ${employee.name}` : `Assigned to ${employee.name}`,
+    actor: req.user?.name ?? "Admin",
+    timestamp: new Date(),
+  };
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: {
+        employeeId: employee._id,
+        status: nextStatus,
+        assignedByName: req.user?.name ?? "Admin",
+        assignedAt: new Date(),
+      },
+      $push: { activity: activityEntry },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please refresh and retry");
 
   await Promise.all([
     recalcEmployeeStats(employee._id),
@@ -313,37 +400,37 @@ export const assignWork = asyncHandler(async (req, res) => {
   ]);
 
   await Promise.all([
-    notifyWork("Work assigned", `${work.title} assigned to ${employee.name}`, `/master-admin/work/${work.code}`),
+    notifyWork("Work assigned", `${updated.title} assigned to ${employee.name}`, `/master-admin/work/${updated.code}`),
     notifyEmployee(employee._id, {
       title: previousEmployeeId ? "Task reassigned to you" : "New task assigned to you",
-      description: work.title,
-      href: `/employee/tasks/${work.code}`,
+      description: updated.title,
+      href: `/employee/tasks/${updated.code}`,
     }),
     previousEmployeeId
       ? notifyEmployee(previousEmployeeId, {
           title: "Task reassigned",
-          description: `${work.code} was reassigned to ${employee.name}.`,
+          description: `${updated.code} was reassigned to ${employee.name}.`,
         })
       : null,
   ]);
-  upsertWorkConversation(work, req.user?._id).catch(() => {});
+  upsertWorkConversation(updated, req.user?._id).catch(() => {});
   if (!previousEmployeeId) {
     dispatchWorkAutomationEmail({
-      work,
+      work: updated,
       templateKey: "WORK_ORDER_STARTED",
       assigneeName: employee.name,
-      idempotencyKey: `work:${work._id}:started:${employee._id}`,
+      idempotencyKey: `work:${updated._id}:started:${employee._id}`,
     });
   }
-  emitEvent("work:updated", work.toJSON());
+  emitEvent("work:updated", updated.toJSON());
 
-  return sendSuccess(res, work.toJSON());
+  return sendSuccess(res, updated.toJSON());
 });
 
 /** PATCH /api/works/:id/progress */
 export const updateProgress = asyncHandler(async (req, res) => {
   if (req.user?.role !== "EMPLOYEE") throw ApiError.forbidden("Only employees can update work progress");
-  const work = await Work.findOne(byIdOrCode(req.params.id));
+  const work = await Work.findOne(byIdOrCode(req.params.id)).lean();
   if (!work) throw ApiError.notFound("Work not found");
   assertEmployeeOwnsWork(req.user, work);
 
@@ -351,188 +438,561 @@ export const updateProgress = asyncHandler(async (req, res) => {
     throw ApiError.conflict("Progress cannot be changed while work is under review or complete");
   }
 
+  const idempotencyKey = req.body.idempotencyKey?.trim() || "";
+  if (idempotencyKey && (work.progressHistory || []).some((entry) => entry.idempotencyKey === idempotencyKey)) {
+    const hydrated = await Work.findById(work._id);
+    return sendSuccess(res, hydrated.toJSON());
+  }
+
+  const previousProgress = Number(work.progress ?? 0);
+  const nextProgress = req.body.progress !== undefined ? Number(req.body.progress) : previousProgress;
   const previousBlockedReason = work.blockedReason;
   const isStarting = work.status !== "IN_PROGRESS" && (
     req.body.start || (
       ["ASSIGNED", "CHANGES_REQUESTED"].includes(work.status) &&
-      req.body.progress !== undefined &&
-      req.body.progress > 0
+      nextProgress > 0
     )
   );
-  if (isStarting) {
-    if (work.status !== "IN_PROGRESS") assertTransition(work, "IN_PROGRESS");
-    work.status = "IN_PROGRESS";
+  if (isStarting && work.status !== "IN_PROGRESS") {
+    assertTransition(work, "IN_PROGRESS");
   }
-  if (req.body.progress !== undefined) work.progress = req.body.progress;
-  if (req.body.progressNote !== undefined) work.progressNote = req.body.progressNote;
-  if (req.body.blockedReason !== undefined) work.blockedReason = req.body.blockedReason;
 
   const actor = req.user?.name ?? "Employee";
+  const now = new Date();
+  const completedWork = req.body.completedWork ?? "";
+  const nextPlannedActivity = req.body.nextPlannedActivity ?? "";
+  const noteText = req.body.progressNote !== undefined ? req.body.progressNote : work.progressNote || "";
+  const supportingReference = req.body.supportingReference ?? "";
+
+  const setFields = {
+    progress: nextProgress,
+    progressUpdatedAt: now,
+    progressUpdatedByName: actor,
+  };
+  if (isStarting) setFields.status = "IN_PROGRESS";
+  if (req.body.progressNote !== undefined) setFields.progressNote = req.body.progressNote;
+  if (req.body.blockedReason !== undefined) setFields.blockedReason = req.body.blockedReason;
+
+  const progressHistoryEntry = {
+    previousProgress,
+    newProgress: nextProgress,
+    completedWork,
+    nextPlannedActivity,
+    note: req.body.progressNote ?? "",
+    supportingReference,
+    updatedBy: req.user._id,
+    updatedByName: actor,
+    employeeId: work.employeeId,
+    idempotencyKey,
+    updatedAt: now,
+  };
+
   const details = [
-    req.body.progress !== undefined ? `Progress: ${req.body.progress}%` : "",
-    req.body.progressNote || "",
+    `${previousProgress}% → ${nextProgress}%`,
+    completedWork ? `Completed: ${completedWork}` : "",
+    nextPlannedActivity ? `Next: ${nextPlannedActivity}` : "",
+    noteText && noteText !== completedWork ? noteText : "",
     req.body.blockedReason ? `Blocked: ${req.body.blockedReason}` : "",
     previousBlockedReason && req.body.blockedReason === "" ? "Block cleared" : "",
   ].filter(Boolean);
-  work.log(isStarting ? "Work Started" : "Progress Updated", actor, details.join(" · "));
-  await work.save();
 
-  if (work.employeeId) await recalcEmployeeStats(work.employeeId);
-  if (isStarting || [25, 50, 75].includes(Number(work.progress))) {
+  const activityEntry = {
+    label: isStarting ? "Work Started" : "Progress Updated",
+    actor,
+    description: details.join(" · "),
+    timestamp: now,
+  };
+
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: setFields,
+      $push: {
+        progressHistory: progressHistoryEntry,
+        activity: activityEntry,
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please reload and retry");
+
+  if (updated.employeeId) await recalcEmployeeStats(updated.employeeId);
+
+  await notifyWork(
+    "Work progress updated",
+    `${actor} updated ${updated.code || updated.title} to ${nextProgress}%`,
+    `/master-admin/work/${updated._id}`
+  );
+  emitEvent("work:updated", updated.toJSON());
+
+  const milestoneHit = [25, 50, 75, 100].includes(nextProgress) && nextProgress !== previousProgress;
+  if (milestoneHit) {
     dispatchWorkAutomationEmail({
-      work,
+      work: updated,
       templateKey: "PROJECT_PROGRESS_UPDATE",
-      idempotencyKey: `work:${work._id}:progress:${work.progress}:${work.status}`,
+      customMessage: `Work progress has reached ${nextProgress}%.`,
+      idempotencyKey: `work:${updated._id}:progress:${nextProgress}:${updated.status}`,
     });
   }
-  return sendSuccess(res, work.toJSON());
+  return sendSuccess(res, updated.toJSON());
 });
 
-/** POST /api/works/:id/submit — employee hands work back for review. */
+/** POST /api/works/:id/submit — employee hands work back for review without forcing 100% progress. */
 export const submitWork = asyncHandler(async (req, res) => {
   if (req.user?.role !== "EMPLOYEE") throw ApiError.forbidden("Only employees can submit work for review");
-  const work = await Work.findOne(byIdOrCode(req.params.id));
+  const work = await Work.findOne(byIdOrCode(req.params.id)).lean();
   if (!work) throw ApiError.notFound("Work not found");
   assertEmployeeOwnsWork(req.user, work);
   assertTransition(work, "SUBMITTED");
 
   const actor = req.user?.name ?? "Employee";
-  work.employeeReport = {
+  const now = new Date();
+  const employeeReport = {
     summary: req.body.summary,
     remarks: req.body.remarks ?? "",
     timeSpent: req.body.timeSpent ?? "",
     files: work.employeeReport?.files ?? [],
     screenshots: work.employeeReport?.screenshots ?? [],
-    submittedAt: new Date(),
+    submittedAt: now,
   };
-  work.status = "SUBMITTED";
-  work.progress = 100;
-  work.blockedReason = "";
-  work.log("Submitted for Review", actor, req.body.summary);
-  await work.save();
 
-  if (work.employeeId) await recalcEmployeeStats(work.employeeId);
-  await notifyWork(`${actor} submitted work`, `${work.title} is ready for review`, `/master-admin/work/${work.code}`);
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: {
+        employeeReport,
+        status: "SUBMITTED",
+        blockedReason: "",
+      },
+      $push: {
+        activity: {
+          label: "Submitted for Review",
+          actor,
+          description: `${req.body.summary} (at ${work.progress ?? 0}%)`,
+          timestamp: now,
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please refresh and retry");
+
+  if (updated.employeeId) await recalcEmployeeStats(updated.employeeId);
+  await notifyWork(`${actor} submitted work`, `${updated.title} (${updated.progress}%) is ready for review`, `/master-admin/work/${updated.code}`);
   dispatchWorkAutomationEmail({
-    work,
+    work: updated,
     templateKey: "WORK_MILESTONE_COMPLETED",
     customMessage: req.body.summary,
-    idempotencyKey: `work:${work._id}:submitted:${work.revisionHistory?.length || 0}`,
+    idempotencyKey: `work:${updated._id}:submitted:${updated.revisionHistory?.length || 0}`,
   });
-  emitEvent("work:updated", work.toJSON());
+  emitEvent("work:updated", updated.toJSON());
 
+  return sendSuccess(res, updated.toJSON());
+});
+
+/** PUT /api/works/:id/checklist — Admin maintains the lightweight checklist */
+export const replaceChecklist = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  const existing = new Map((work.checklist || []).map((item) => [String(item._id), item]));
+  const checklist = req.body.items.map((item, index) => {
+    const previous = item.id ? existing.get(String(item.id)) : null;
+    return {
+      _id: previous?._id,
+      title: item.title,
+      description: item.description,
+      required: item.required,
+      completed: previous?.completed ?? false,
+      completedByName: previous?.completedByName ?? "",
+      completedAt: previous?.completedAt,
+      displayOrder: item.displayOrder ?? index,
+    };
+  });
+  work.checklist = checklist;
+  work.checklistProgressEnabled = req.body.checklistProgressEnabled;
+  if (work.checklistProgressEnabled && checklist.length) {
+    const completed = checklist.filter((item) => item.completed).length;
+    work.progress = Math.round((completed / checklist.length) * 100);
+  }
+  work.log("Checklist Updated", req.user?.name ?? "Admin");
+  await work.save();
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** PATCH /api/works/:id/checklist/:itemId — assigned employee can complete/reopen */
+export const toggleChecklistItem = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  assertEmployeeOwnsWork(req.user, work);
+  if (!["ASSIGNED", "IN_PROGRESS", "CHANGES_REQUESTED"].includes(work.status)) {
+    throw ApiError.conflict("Checklist cannot be changed while work is under review or complete");
+  }
+  const item = (work.checklist || []).find((candidate) => String(candidate._id) === String(req.params.itemId));
+  if (!item) throw ApiError.notFound("Checklist item not found");
+  item.completed = req.body.completed;
+  item.completedByName = req.body.completed ? (req.user?.name ?? "Employee") : "";
+  item.completedAt = req.body.completed ? new Date() : undefined;
+  if (work.checklistProgressEnabled && work.checklist.length) {
+    const completed = work.checklist.filter((candidate) => candidate.completed).length;
+    work.progress = Math.round((completed / work.checklist.length) * 100);
+  }
+  work.log(
+    req.body.completed ? "Checklist Item Completed" : "Checklist Item Reopened",
+    req.user?.name ?? "Employee",
+    item.title
+  );
+  await work.save();
+  await recalcEmployeeStats(work.employeeId);
+  notifyWork("Checklist updated", `${work.code}: ${item.title}`, `/master-admin/work/${work.code}`);
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/blocker */
+export const reportBlocker = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  assertEmployeeOwnsWork(req.user, work);
+  const now = new Date();
+  work.blocker = {
+    ...req.body,
+    status: "ACTIVE",
+    reportedByName: req.user?.name ?? "Employee",
+    reportedAt: now,
+  };
+  work.blockedReason = req.body.description;
+  work.log("Blocker Reported", req.user?.name ?? "Employee", `${req.body.category}: ${req.body.description}`);
+  await work.save();
+  await Promise.all([
+    notifyWork("Work blocker reported", `${work.code}: ${req.body.category}`, `/master-admin/work/${work.code}`),
+    recalcEmployeeStats(work.employeeId),
+  ]);
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/blocker/resolve */
+export const resolveBlocker = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  if (!work.blocker || work.blocker.status !== "ACTIVE") throw ApiError.badRequest("No active blocker");
+  work.blocker.status = "RESOLVED";
+  work.blocker.resolutionNote = req.body.resolutionNote;
+  work.blocker.resolvedByName = req.user?.name ?? "Admin";
+  work.blocker.resolvedAt = new Date();
+  work.blockedReason = "";
+  work.log("Blocker Resolved", req.user?.name ?? "Admin", req.body.resolutionNote);
+  await work.save();
+  if (work.employeeId) {
+    await notifyEmployee(work.employeeId, {
+      title: "Blocker resolved",
+      description: `${work.code}: ${req.body.resolutionNote || "The blocker has been resolved."}`,
+      href: `/employee/tasks/${work.code}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/deadline-extension */
+export const requestDeadlineExtension = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  assertEmployeeOwnsWork(req.user, work);
+  if ((work.deadlineExtensions || []).some((item) => item.status === "PENDING")) {
+    throw ApiError.conflict("A deadline extension request is already pending");
+  }
+  const requestedDeadline = new Date(req.body.requestedDeadline);
+  if (!Number.isFinite(requestedDeadline.getTime()) || requestedDeadline <= new Date(work.deadline)) {
+    throw ApiError.badRequest("Requested deadline must be later than the current deadline");
+  }
+  work.deadlineExtensions.push({
+    currentDeadline: work.deadline,
+    requestedDeadline,
+    reason: req.body.reason,
+    supportingNote: req.body.supportingNote,
+    status: "PENDING",
+    requestedByName: req.user?.name ?? "Employee",
+    requestedAt: new Date(),
+  });
+  work.log("Deadline Extension Requested", req.user?.name ?? "Employee", req.body.reason);
+  await work.save();
+  await notifyWork("Deadline extension requested", `${work.code}: ${req.body.reason}`, `/master-admin/work/${work.code}`);
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/deadline-extension/:requestId */
+export const reviewDeadlineExtension = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  const request = (work.deadlineExtensions || []).find((item) => String(item._id) === String(req.params.requestId));
+  if (!request) throw ApiError.notFound("Deadline extension request not found");
+  if (request.status !== "PENDING") throw ApiError.badRequest("Deadline extension request already reviewed");
+  const approved = req.body.decision === "APPROVE";
+  request.status = approved ? "APPROVED" : "REJECTED";
+  request.reviewedByName = req.user?.name ?? "Admin";
+  request.reviewedAt = new Date();
+  request.reviewNote = req.body.reviewNote;
+  if (approved) work.deadline = request.requestedDeadline;
+  work.log(
+    approved ? "Deadline Extension Approved" : "Deadline Extension Rejected",
+    req.user?.name ?? "Admin",
+    req.body.reviewNote || (approved ? "Requested deadline approved" : "Requested deadline rejected")
+  );
+  await work.save();
+  if (work.employeeId) {
+    await notifyEmployee(work.employeeId, {
+      title: approved ? "Deadline extension approved" : "Deadline extension rejected",
+      description: `${work.code}: ${req.body.reviewNote || (approved ? "Your requested deadline was approved." : "Your requested deadline was rejected.")}`,
+      href: `/employee/tasks/${work.code}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/submissions — versioned employee submission */
+export const submitVersion = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  assertEmployeeOwnsWork(req.user, work);
+  if (!["IN_PROGRESS", "CHANGES_REQUESTED"].includes(work.status)) {
+    throw ApiError.conflict("Work is not editable for submission");
+  }
+  const requiredIncomplete = (work.checklist || []).filter((item) => item.required && !item.completed);
+  if (requiredIncomplete.length) {
+    throw ApiError.badRequest(`Complete required checklist items: ${requiredIncomplete.map((item) => item.title).join(", ")}`);
+  }
+  const files = await FileAsset.find({
+    _id: { $in: req.body.fileIds },
+    workId: work._id,
+  }).lean();
+  if (files.length !== req.body.fileIds.length) throw ApiError.badRequest("One or more deliverable files are invalid");
+  const nextVersion = (work.submissions || []).reduce((max, item) => Math.max(max, item.version || 0), 0) + 1;
+  const version = {
+    version: nextVersion,
+    summary: req.body.summary,
+    completedDeliverables: req.body.completedDeliverables,
+    remarks: req.body.remarks,
+    externalLinks: req.body.externalLinks,
+    files: files.map((file) => ({
+      name: file.name,
+      url: `/api/files/${file._id}/download`,
+      type: file.type,
+      size: file.size,
+      uploadedBy: file.uploadedBy,
+      uploadedAt: file.uploadedAt,
+    })),
+    checklistSnapshot: (work.checklist || []).map((item) => item.toJSON ? item.toJSON() : item),
+    progressSnapshot: work.progress,
+    submittedByName: req.user?.name ?? "Employee",
+    submittedAt: new Date(),
+    reviewStatus: "SUBMITTED",
+  };
+  work.submissions.push(version);
+  work.attachments = version.files;
+  work.employeeReport = {
+    summary: req.body.summary,
+    remarks: req.body.remarks,
+    timeSpent: work.employeeReport?.timeSpent ?? "",
+    files: version.files,
+    screenshots: work.employeeReport?.screenshots ?? [],
+    submittedAt: version.submittedAt,
+  };
+  assertTransition(work, "SUBMITTED");
+  work.status = "SUBMITTED";
+  work.blockedReason = "";
+  work.log("Submitted for Review", req.user?.name ?? "Employee", `Version ${nextVersion}: ${req.body.summary}`);
+  await work.save();
+  await recalcEmployeeStats(work.employeeId);
+  await notifyWork(
+    "Work submitted for review",
+    `${work.code} submission version ${nextVersion} is ready for review`,
+    `/master-admin/work/${work.code}`
+  );
+  emitEvent("work:updated", work.toJSON());
+  return sendSuccess(res, work.toJSON());
+});
+
+/** POST /api/works/:id/submissions/review */
+export const reviewSubmission = asyncHandler(async (req, res) => {
+  const work = await Work.findOne(byIdOrCode(req.params.id));
+  if (!work) throw ApiError.notFound("Work not found");
+  if (work.status !== "SUBMITTED") throw ApiError.badRequest("Work is not awaiting review");
+  const submission = (work.submissions || []).find((item) => String(item._id) === String(req.body.submissionId));
+  if (!submission) throw ApiError.notFound("Submission version not found");
+  const approved = req.body.decision === "APPROVE";
+  submission.reviewStatus = approved ? "APPROVED" : "CHANGES_REQUESTED";
+  submission.feedback = req.body.feedback;
+  submission.reviewedByName = req.user?.name ?? "Admin";
+  submission.reviewedAt = new Date();
+  const nextStatus = approved ? "APPROVED" : "CHANGES_REQUESTED";
+  assertTransition(work, nextStatus);
+  work.status = nextStatus;
+  work.log(
+    approved ? "Submission Approved" : "Changes Requested",
+    req.user?.name ?? "Admin",
+    req.body.feedback || `Submission version ${submission.version}`
+  );
+  if (!approved) {
+    work.revisionHistory.push({
+      notes: req.body.feedback || `Changes required for submission version ${submission.version}`,
+      priority: work.priority,
+      requestedBy: req.user?._id,
+      requestedAt: new Date(),
+    });
+  }
+  await work.save();
+  if (work.employeeId) {
+    await notifyEmployee(work.employeeId, {
+      title: approved ? "Submission approved" : "Changes requested",
+      description: `${work.code}: ${req.body.feedback || (approved ? "Submission approved." : "Please revise your submission.")}`,
+      href: `/employee/tasks/${work.code}`,
+    });
+  }
+  emitEvent("work:updated", work.toJSON());
   return sendSuccess(res, work.toJSON());
 });
 
 /** POST /api/works/:id/approve */
 export const approveWork = asyncHandler(async (req, res) => {
-  const work = await Work.findOne(byIdOrCode(req.params.id));
+  const work = await Work.findOne(byIdOrCode(req.params.id)).lean();
   if (!work) throw ApiError.notFound("Work not found");
   assertTransition(work, "APPROVED");
 
-  work.status = "APPROVED";
-  work.log("Work Approved", req.user?.name ?? "Admin");
-  await work.save();
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: { status: "APPROVED" },
+      $push: {
+        activity: {
+          label: "Work Approved",
+          actor: req.user?.name ?? "Admin",
+          timestamp: new Date(),
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please refresh and retry");
 
-  if (work.employeeId) await recalcEmployeeStats(work.employeeId);
+  if (updated.employeeId) await recalcEmployeeStats(updated.employeeId);
 
   await Promise.all([
-    notifyWork("Work approved", `${work.title} was approved`, `/master-admin/work/${work.code}`),
-    work.employeeId
-      ? notifyEmployee(work.employeeId, {
+    notifyWork("Work approved", `${updated.title} was approved`, `/master-admin/work/${updated.code}`),
+    updated.employeeId
+      ? notifyEmployee(updated.employeeId, {
           title: "Work approved",
-          description: `${work.title} was approved and is awaiting Admin completion.`,
-          href: `/employee/tasks/${work.code}`,
+          description: `${updated.title} was approved and is awaiting Admin completion.`,
+          href: `/employee/tasks/${updated.code}`,
         })
       : null,
   ]);
-  upsertWorkConversation(work, req.user?._id).catch(() => {});
-  if (!previousEmployeeId) {
-    dispatchWorkAutomationEmail({
-      work,
-      templateKey: "WORK_ORDER_STARTED",
-      assigneeName: employee.name,
-      idempotencyKey: `work:${work._id}:started:${employee._id}`,
-    });
-  }
-  emitEvent("work:updated", work.toJSON());
+  emitEvent("work:updated", updated.toJSON());
 
-  return sendSuccess(res, work.toJSON());
+  return sendSuccess(res, updated.toJSON());
 });
 
 /** POST /api/works/:id/request-changes */
 export const requestChanges = asyncHandler(async (req, res) => {
-  const work = await Work.findOne(byIdOrCode(req.params.id));
+  const work = await Work.findOne(byIdOrCode(req.params.id)).lean();
   if (!work) throw ApiError.notFound("Work not found");
   assertTransition(work, "CHANGES_REQUESTED");
 
   const { notes, priority, deadline } = req.body;
-  work.revisionHistory.push({
-    notes,
+  const now = new Date();
+  const setFields = {
+    status: "CHANGES_REQUESTED",
     priority,
-    deadline: deadline ? new Date(deadline) : undefined,
-    requestedBy: req.user?._id,
-    requestedAt: new Date(),
-  });
-  work.status = "CHANGES_REQUESTED";
-  work.priority = priority;
-  if (deadline) work.deadline = new Date(deadline);
-  work.log("Changes Requested", req.user?.name ?? "Admin", notes);
-  await work.save();
+  };
+  if (deadline) setFields.deadline = new Date(deadline);
 
-  if (work.employeeId) await recalcEmployeeStats(work.employeeId);
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: setFields,
+      $push: {
+        revisionHistory: {
+          notes,
+          priority,
+          deadline: deadline ? new Date(deadline) : undefined,
+          requestedBy: req.user?._id,
+          requestedAt: now,
+        },
+        activity: {
+          label: "Changes Requested",
+          actor: req.user?.name ?? "Admin",
+          description: notes,
+          timestamp: now,
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please refresh and retry");
+
+  if (updated.employeeId) await recalcEmployeeStats(updated.employeeId);
 
   await Promise.all([
-    notifyWork("Revision requested", `${work.title}: ${notes.slice(0, 90)}`, `/master-admin/work/${work.code}`),
-    work.employeeId
-      ? notifyEmployee(work.employeeId, {
+    notifyWork("Revision requested", `${updated.title}: ${notes.slice(0, 90)}`, `/master-admin/work/${updated.code}`),
+    updated.employeeId
+      ? notifyEmployee(updated.employeeId, {
           title: "Changes requested",
-          description: `${work.title}: ${notes.slice(0, 300)}`,
-          href: `/employee/tasks/${work.code}`,
+          description: `${updated.title}: ${notes.slice(0, 300)}`,
+          href: `/employee/tasks/${updated.code}`,
         })
       : null,
   ]);
-  upsertWorkConversation(work, req.user?._id).catch(() => {});
-  if (!previousEmployeeId) {
-    dispatchWorkAutomationEmail({
-      work,
-      templateKey: "WORK_ORDER_STARTED",
-      assigneeName: employee.name,
-      idempotencyKey: `work:${work._id}:started:${employee._id}`,
-    });
-  }
-  emitEvent("work:updated", work.toJSON());
+  emitEvent("work:updated", updated.toJSON());
 
-  return sendSuccess(res, work.toJSON());
+  return sendSuccess(res, updated.toJSON());
 });
 
 /** POST /api/works/:id/complete */
 export const completeWork = asyncHandler(async (req, res) => {
-  const work = await Work.findOne(byIdOrCode(req.params.id));
+  const work = await Work.findOne(byIdOrCode(req.params.id)).lean();
   if (!work) throw ApiError.notFound("Work not found");
   assertTransition(work, "COMPLETED");
 
-  work.status = "COMPLETED";
-  work.progress = 100;
-  work.log("Marked Completed", req.user?.name ?? "Admin");
-  await work.save();
+  const updated = await Work.findOneAndUpdate(
+    { _id: work._id, status: work.status },
+    {
+      $set: {
+        status: "COMPLETED",
+        progress: 100,
+        completedAt: new Date(),
+        completedByName: req.user?.name ?? "Admin",
+      },
+      $push: {
+        activity: {
+          label: "Marked Completed",
+          actor: req.user?.name ?? "Admin",
+          timestamp: new Date(),
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw ApiError.conflict("Work status changed concurrently; please refresh and retry");
 
-  if (work.employeeId) await recalcEmployeeStats(work.employeeId);
-  if (work.employeeId) {
-    await notifyEmployee(work.employeeId, {
+  if (updated.employeeId) await recalcEmployeeStats(updated.employeeId);
+  if (updated.employeeId) {
+    await notifyEmployee(updated.employeeId, {
       title: "Work completed",
-      description: `${work.title} has been marked complete by Admin.`,
-      href: `/employee/tasks/${work.code}`,
+      description: `${updated.title} has been marked complete by Admin.`,
+      href: `/employee/tasks/${updated.code}`,
     });
   }
 
-  emitEvent("work:updated", work.toJSON());
+  emitEvent("work:updated", updated.toJSON());
   dispatchWorkAutomationEmail({
-    work,
+    work: updated,
     templateKey: "WORK_COMPLETION",
-    idempotencyKey: `work:${work._id}:completed`,
+    idempotencyKey: `work:${updated._id}:completed`,
   });
-  return sendSuccess(res, work.toJSON());
+  return sendSuccess(res, updated.toJSON());
 });
 
 /** DELETE /api/works/:id */

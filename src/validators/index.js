@@ -24,6 +24,7 @@ import { FOLLOW_UP_COMMUNICATION_TYPES, FOLLOW_UP_INTEREST_LEVELS } from "../mod
 import { CUSTOMER_DECISION_EVIDENCE_TYPES, QUOTATION_STATUSES } from "../models/Quotation.js";
 import { EMAIL_TEMPLATE_KEYS } from "../models/EmailTemplate.js";
 import { PAYMENT_METHODS, PAYMENT_STATUSES } from "../models/PaymentRecord.js";
+import { PROMISE_STATUSES } from "../models/PaymentPromise.js";
 
 const objectIdish = z.string().min(1);
 const optionalDate = z.union([z.string(), z.date()]).optional();
@@ -43,6 +44,15 @@ export const paginationQuery = z.object({
 });
 
 export const idParam = z.object({ id: z.string().min(1) });
+export const workIdParam = z.object({ workId: z.string().min(1) });
+export const workChecklistItemParam = z.object({
+  id: z.string().min(1),
+  itemId: z.string().min(1),
+});
+export const workDeadlineExtensionParam = z.object({
+  id: z.string().min(1),
+  requestId: z.string().min(1),
+});
 
 /* Auth ------------------------------------------------------------------- */
 export const authSchemas = {
@@ -247,6 +257,7 @@ export const workSchemas = {
     employeeId: objectIdish.optional().or(z.literal("")),
     projectId: objectIdish.optional(),
     teamDepartment: z.string().trim().max(120).optional().default(""),
+    manualContractAmountPaise: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   }),
   update: z.object({
     title: z.string().min(1).optional(),
@@ -254,14 +265,19 @@ export const workSchemas = {
     priority: z.enum(PRIORITIES).optional(),
     deadline: optionalDate,
     progress: z.coerce.number().min(0).max(100).optional(),
+    manualContractAmountPaise: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   }),
   assign: z.object({ employeeId: objectIdish }),
   progress: z.object({
-    progress: z.coerce.number().min(0).max(100).optional(),
+    progress: z.coerce.number().int("Progress must be a whole percentage").min(0).max(100).optional(),
     start: z.boolean().optional(),
+    completedWork: z.string().trim().max(2000).optional(),
+    nextPlannedActivity: z.string().trim().max(1000).optional(),
     progressNote: z.string().trim().max(2000).optional(),
+    supportingReference: z.string().trim().max(500).optional(),
     blockedReason: z.string().trim().max(1000).optional(),
-  }).refine((value) => Object.keys(value).length > 0, "Provide at least one progress update"),
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }).strict(),
   revision: z.object({
     notes: z.string().min(1, "Describe the changes required"),
     priority: z.enum(PRIORITIES).default("MEDIUM"),
@@ -271,6 +287,60 @@ export const workSchemas = {
     summary: z.string().trim().min(1, "A summary is required").max(5000),
     remarks: z.string().trim().max(3000).optional().default(""),
     timeSpent: z.string().trim().max(100).optional().default(""),
+  }),
+  checklistReplace: z.object({
+    checklistProgressEnabled: z.boolean().optional().default(false),
+    items: z.array(z.object({
+      id: objectIdish.optional(),
+      title: z.string().trim().min(1).max(200),
+      description: z.string().trim().max(1000).optional().default(""),
+      required: z.boolean().optional().default(false),
+      displayOrder: z.number().int().min(0).optional(),
+    })).max(100).default([]),
+  }),
+  checklistToggle: z.object({
+    completed: z.boolean(),
+  }),
+  blocker: z.object({
+    category: z.enum([
+      "Waiting for client information",
+      "Waiting for approval",
+      "Technical issue",
+      "Resource unavailable",
+      "Dependency on another task",
+      "Server or hosting issue",
+      "Other",
+    ]),
+    description: z.string().trim().min(1).max(2000),
+    expectedResolutionDate: optionalDate,
+    supportingReference: z.string().trim().max(500).optional().default(""),
+  }),
+  resolveBlocker: z.object({
+    resolutionNote: z.string().trim().max(2000).optional().default(""),
+  }),
+  extensionRequest: z.object({
+    requestedDeadline: z.union([z.string().min(1), z.date()]),
+    reason: z.string().trim().min(1).max(2000),
+    supportingNote: z.string().trim().max(2000).optional().default(""),
+  }),
+  extensionDecision: z.object({
+    decision: z.enum(["APPROVE", "REJECT"]),
+    reviewNote: z.string().trim().max(2000).optional().default(""),
+  }),
+  submission: z.object({
+    summary: z.string().trim().min(1).max(5000),
+    completedDeliverables: z.string().trim().max(5000).optional().default(""),
+    remarks: z.string().trim().max(3000).optional().default(""),
+    externalLinks: z.array(z.object({
+      label: z.string().trim().max(120).optional().default("Deliverable"),
+      url: z.string().trim().url().refine((url) => /^https?:\/\//i.test(url), "External links must use HTTP(S)").max(2000),
+    })).max(20).optional().default([]),
+    fileIds: z.array(objectIdish).max(20).optional().default([]),
+  }),
+  reviewSubmission: z.object({
+    submissionId: objectIdish,
+    decision: z.enum(["APPROVE", "CHANGES_REQUESTED"]),
+    feedback: z.string().trim().max(3000).optional().default(""),
   }),
 };
 
@@ -395,6 +465,7 @@ const quotationDraftFields = {
   exclusions: z.string().trim().max(3000).optional().default(""),
   advancePaymentType: z.enum(["NONE", "PERCENTAGE", "FIXED_INR"]).optional().default("NONE"),
   advancePaymentValue: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().default(0),
+  advancePaymentValueUnit: z.enum(["BASIS_POINTS", "PAISE"]).optional(),
   paymentMilestones: z.string().trim().max(3000).optional().default(""),
   lineItems: z.array(quotationLineItem).min(1).max(100),
   validFrom: z.iso.datetime(),
@@ -412,6 +483,12 @@ function validateQuotationDates(value, context) {
   }
   if (value.advancePaymentType === "PERCENTAGE" && Number(value.advancePaymentValue ?? 0) > 10_000) {
     context.addIssue({ code: "custom", path: ["advancePaymentValue"], message: "Advance percentage cannot exceed 100%" });
+  }
+  if (value.advancePaymentType === "PERCENTAGE" && Number(value.advancePaymentValue ?? 0) > 0 && value.advancePaymentValueUnit !== "BASIS_POINTS") {
+    context.addIssue({ code: "custom", path: ["advancePaymentValueUnit"], message: "Percentage advances must be stored in basis points" });
+  }
+  if (value.advancePaymentType === "FIXED_INR" && Number(value.advancePaymentValue ?? 0) > 0 && value.advancePaymentValueUnit !== "PAISE") {
+    context.addIssue({ code: "custom", path: ["advancePaymentValueUnit"], message: "Fixed advances must be stored in paise" });
   }
 }
 
@@ -444,15 +521,19 @@ export const quotationSchemas = {
   }),
   customerDecision: z.object({
     decision: z.enum(["ACCEPTED", "REJECTED", "CHANGES_REQUESTED"]),
+    version: z.number().int().positive().optional(),
     evidenceType: z.enum(CUSTOMER_DECISION_EVIDENCE_TYPES).default("OTHER"),
     evidenceReference: z.string().trim().max(300).optional().default(""),
     note: z.string().trim().max(2000).optional().default(""),
+    decidedAt: optionalDate,
+    negotiationRequired: z.boolean().optional().default(false),
     requestedAmountPaise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     requestedChanges: z.string().trim().max(3000).optional().default(""),
     followUpDate: optionalDate,
     rejectionCategory: z.string().trim().max(120).optional().default(""),
   }),
   verifyCustomerDecision: z.object({
+    version: z.number().int().positive().optional(),
     note: z.string().trim().max(2000).optional().default(""),
     evidenceReference: z.string().trim().max(300).optional().default(""),
   }),
@@ -481,18 +562,37 @@ export const quotationSchemas = {
     }).superRefine(validateQuotationDates),
   }),
   convertToWork: z.object({
+    version: z.number().int().positive().optional(),
     title: z.string().trim().min(2, "Work order title is required").max(200),
     description: z.string().trim().max(5000).optional().default(""),
     scope: z.string().trim().max(5000).optional().default(""),
     deliverables: z.string().trim().max(5000).optional().default(""),
+    estimatedTimeline: z.string().trim().max(300).optional().default(""),
     service: z.string().trim().min(1).max(160).optional(),
     priority: z.enum(PRIORITIES).default("MEDIUM"),
     startDate: optionalDate,
-    deadline: z.union([z.string(), z.date()]),
-    employeeId: objectIdish.optional().or(z.literal("")),
+    deadline: z.union([z.string().min(1, "Target deadline is required"), z.date()]),
+    employeeId: objectIdish,
     projectId: objectIdish.optional().or(z.literal("")),
     teamDepartment: z.string().trim().max(120).optional().default(""),
     notes: z.string().trim().max(3000).optional().default(""),
+    legacyAdvanceDuePaise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    legacyAdvanceReviewNote: z.string().trim().min(3).max(1000).optional(),
+  }).superRefine((value, context) => {
+    if (value.legacyAdvanceDuePaise !== undefined && !value.legacyAdvanceReviewNote) {
+      context.addIssue({
+        code: "custom",
+        path: ["legacyAdvanceReviewNote"],
+        message: "A review note is required for a legacy advance override",
+      });
+    }
+    if (value.legacyAdvanceReviewNote && value.legacyAdvanceDuePaise === undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["legacyAdvanceDuePaise"],
+        message: "Provide the reviewed legacy advance amount in paise",
+      });
+    }
   }),
   expire: z.object({}),
   revision: z.object({}),
@@ -743,6 +843,30 @@ export const paymentSchemas = {
     quotationId: z.string().optional(),
     clientId: z.string().optional(),
   }),
+  dashboard: paginationQuery.extend({
+    page: z.coerce.number().int().positive().default(1),
+    limit: z.coerce.number().int().positive().max(100).default(25),
+    year: z.coerce.number().int().min(2000).max(2100).optional(),
+    clientId: objectIdish.optional(),
+    workStatus: z.enum(WORK_STATUSES).optional(),
+    paymentStatus: z.enum([
+      "UNPAID",
+      "PARTIALLY_PAID",
+      "FULLY_PAID",
+      "OVERDUE",
+      "PENDING_VERIFICATION",
+      "NEEDS_RECONCILIATION",
+    ]).optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    overdueOnly: z.enum(["true", "false"]).transform((value) => value === "true").optional().default(false),
+    pendingVerificationOnly: z.enum(["true", "false"]).transform((value) => value === "true").optional().default(false),
+    sort: z.enum(["created-desc", "contract-desc", "outstanding-desc", "overdue-desc", "next-due-asc", "client-asc"]).optional().default("created-desc"),
+  }).superRefine((query, context) => {
+    if (query.from && query.to && query.from > query.to) {
+      context.addIssue({ code: "custom", path: ["to"], message: "End date must be on or after start date" });
+    }
+  }),
   create: z.object({
     workId: objectIdish.optional(),
     quotationId: objectIdish.optional(),
@@ -756,18 +880,131 @@ export const paymentSchemas = {
     sendRequestEmail: z.boolean().default(false),
   }),
   update: z.object({
-    amountReceivedPaise: z.coerce.number().int().min(0).optional(),
-    paymentDate: optionalDate,
-    paymentMethod: z.enum(PAYMENT_METHODS).optional(),
-    referenceId: z.string().trim().max(200).optional(),
     dueDate: optionalDate,
-    status: z.enum(PAYMENT_STATUSES).optional(),
     notes: z.string().trim().max(2000).optional(),
-    verifyPayment: z.boolean().optional(),
-    sendReceiptEmail: z.boolean().optional(),
-  }),
+  }).strict(),
   requestReminder: z.object({
     message: z.string().trim().max(2000).optional(),
+  }),
+  updateMilestone: z.object({
+    paymentMilestone: z.string().trim().min(2).max(200).optional(),
+    amountDuePaise: z.coerce.number().int().positive().optional(),
+    dueDate: optionalDate,
+    notes: z.string().trim().max(2000).optional(),
+    status: z.literal("CANCELLED").optional(),
+  }),
+  recordTransaction: z.object({
+    amountPaise: z.coerce.number().int().positive("Payment amount must be positive"),
+    paymentType: z.enum(["ADVANCE", "PARTIAL", "FINAL"]).default("PARTIAL"),
+    paymentDate: optionalDate,
+    paymentMethod: z.enum(PAYMENT_METHODS).default("BANK_TRANSFER"),
+    referenceId: z.string().trim().max(200).optional().default(""),
+    proofName: z.string().trim().max(255).optional().default(""),
+    proofReference: z.string().trim().max(1000).optional().default(""),
+    proofAssetId: z.string().regex(/^[a-f\d]{24}$/i, "Payment proof identifier is invalid").optional(),
+    notes: z.string().trim().max(2000).optional().default(""),
+    linkedPromiseId: objectIdish.optional(),
+    verifyNow: z.boolean().optional(),
+    sendReceiptEmail: z.boolean().optional(),
+    idempotencyKey: z.string().trim().min(16).max(120),
+  }),
+  verifyTransaction: z.object({
+    decision: z.enum(["VERIFY", "REJECT"]),
+    rejectionReason: z.string().trim().max(1000).optional().default(""),
+    linkedPromiseId: objectIdish.optional(),
+    sendReceiptEmail: z.boolean().default(true),
+  }).superRefine((value, context) => {
+    if (value.decision === "REJECT" && value.rejectionReason.length < 3) {
+      context.addIssue({ code: "custom", path: ["rejectionReason"], message: "A rejection reason is required" });
+    }
+  }),
+  reverseTransaction: z.object({
+    amountPaise: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    reason: z.string().trim().min(3).max(1000),
+    idempotencyKey: z.string().trim().min(16).max(120),
+  }),
+  createPromise: z.object({
+    workId: objectIdish,
+    promisedAmountPaise: z.coerce.number().int().positive("Promised amount must be positive"),
+    promisedDate: z.union([z.string(), z.date()]),
+    customerStatement: z.string().trim().min(2, "Customer statement is required").max(2000),
+    nextFollowUpDate: optionalDate,
+    remarks: z.string().trim().max(2000).optional().default(""),
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }),
+  updatePromise: z.object({
+    status: z.enum(PROMISE_STATUSES).optional(),
+    promisedAmountPaise: z.coerce.number().int().positive().optional(),
+    fulfilledAmountPaise: z.coerce.number().int().min(0).optional(),
+    promisedDate: optionalDate,
+    nextFollowUpDate: optionalDate,
+    customerStatement: z.string().trim().min(2).max(2000).optional(),
+    remarks: z.string().trim().max(2000).optional(),
+  }),
+};
+
+export const finalBillSchemas = {
+  lineItem: z.object({
+    serviceId: objectIdish.optional(),
+    serviceName: z.string().trim().min(1).max(160),
+    description: z.string().trim().max(2000).optional().default(""),
+    quantityMilli: z.coerce.number().int().min(1).max(1_000_000_000),
+    unit: z.string().trim().min(1).max(40).default("Unit"),
+    unitRatePaise: z.coerce.number().int().min(0),
+    discountBps: z.coerce.number().int().min(0).max(10_000).default(0),
+    taxRateBps: z.coerce.number().int().min(0).max(10_000).default(0),
+  }),
+  upsert: z.object({
+    workId: objectIdish,
+    issueDate: optionalDate,
+    servicePeriod: z.string().trim().max(160).optional().default(""),
+    paymentTerms: z.string().trim().max(2000).optional().default(""),
+    notes: z.string().trim().max(2000).optional().default(""),
+    taxMode: z.enum(["NONE", "CGST_SGST", "IGST"]).default("CGST_SGST"),
+    customerBillingAddress: z.string().trim().max(500).optional().default(""),
+    customerGstin: z.string().trim().max(32).optional().default(""),
+    lineItems: z.array(
+      z.object({
+        serviceId: objectIdish.optional(),
+        serviceName: z.string().trim().min(1).max(160),
+        description: z.string().trim().max(2000).optional().default(""),
+        quantityMilli: z.coerce.number().int().min(1).max(1_000_000_000),
+        unit: z.string().trim().min(1).max(40).default("Unit"),
+        unitRatePaise: z.coerce.number().int().min(0),
+        discountBps: z.coerce.number().int().min(0).max(10_000).default(0),
+        taxRateBps: z.coerce.number().int().min(0).max(10_000).default(0),
+      })
+    ).min(1),
+  }),
+  submit: z.object({
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }),
+  review: z.object({
+    note: z.string().trim().max(1000).optional().default(""),
+  }),
+  issue: z.object({
+    authorizeEmployeeSend: z.boolean().default(true),
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }),
+  sendEmail: z.object({
+    recipientEmail: z.string().trim().email().max(254).optional(),
+    subject: z.string().trim().min(2).max(300).optional(),
+    message: z.string().trim().max(5000).optional(),
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }),
+  creditNote: z.object({
+    amountPaise: z.coerce.number().int().positive(),
+    reason: z.string().trim().min(3).max(1000),
+    idempotencyKey: z.string().trim().max(120).optional(),
+  }),
+  agencyBillingSettings: z.object({
+    legalName: z.string().trim().max(200).optional().default(""),
+    registeredAddress: z.string().trim().max(500).optional().default(""),
+    gstin: z.string().trim().max(32).optional().default(""),
+    stateCode: z.string().trim().max(20).optional().default(""),
+    billingEmail: z.string().trim().email().max(254).optional().or(z.literal("")),
+    billingPhone: z.string().trim().max(40).optional().default(""),
+    defaultPaymentTerms: z.string().trim().max(1000).optional().default(""),
   }),
 };
 

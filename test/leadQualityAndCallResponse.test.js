@@ -466,6 +466,16 @@ describe("Phase 1: Lead Quality & Structured Call Response", () => {
     });
     mock.method(LeadFollowUp, "distinct", () => Promise.resolve([]));
     mock.method(Work, "findOne", () => queryStub(workDoc));
+    mock.method(Work, "findOneAndUpdate", (_filter, update) => {
+      if (update?.$set) Object.assign(workDoc, update.$set);
+      if (update?.$push) {
+        for (const [k, v] of Object.entries(update.$push)) {
+          if (!Array.isArray(workDoc[k])) workDoc[k] = [];
+          workDoc[k].push(v);
+        }
+      }
+      return queryStub(workDoc);
+    });
     mock.method(Work, "aggregate", () => Promise.resolve([]));
     mock.method(Employee, "findByIdAndUpdate", () => queryStub(null));
 

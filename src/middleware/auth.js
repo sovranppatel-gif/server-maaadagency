@@ -34,7 +34,7 @@ export const protect = asyncHandler(async (req, _res, next) => {
       if (linkedEmployee) user.employee = linkedEmployee;
     }
     if (!user.employee || !user.employee.isActive) {
-      throw ApiError.forbidden("Employee account is inactive or unlinked");
+      throw ApiError.unauthorized("Employee account is inactive or unlinked");
     }
   }
 

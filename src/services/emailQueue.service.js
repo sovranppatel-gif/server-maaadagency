@@ -1,5 +1,7 @@
 import path from "path";
 import { EmailJob } from "../models/EmailJob.js";
+import { FinalBill } from "../models/FinalBill.js";
+import { PaymentPromise } from "../models/PaymentPromise.js";
 import { Quotation } from "../models/Quotation.js";
 import { Work } from "../models/Work.js";
 import { PaymentRecord } from "../models/PaymentRecord.js";
@@ -14,7 +16,9 @@ import {
   getTemplateByKey,
   renderTemplateContent,
 } from "./emailTemplate.service.js";
+import { generateFinalBillPdf } from "./finalBillPdf.service.js";
 import { generateQuotationPdf } from "./quotationPdf.js";
+import { notifyEmployeeOnce, notifyOnce } from "./notification.service.js";
 import { loadGeneralSettings } from "./settings.service.js";
 
 const RETRY_DELAY_MINUTES = [5, 30, 120];
@@ -25,6 +29,29 @@ function nextRetryDate(attemptCount) {
 }
 
 async function resolveAttachmentBuffer(job) {
+  const logoPath = path.resolve(process.cwd(), "..", "frontend", "public", "images", "logo.png");
+
+  if (job.attachmentType === "FINAL_BILL_PDF" && job.billId) {
+    const bill = await FinalBill.findById(job.billId);
+    if (!bill) throw new Error("Linked final bill not found for PDF attachment");
+    if (!["APPROVED", "ISSUED", "SENT"].includes(bill.status)) {
+      throw new Error("Final bill PDF attachment is only allowed for approved/issued bills");
+    }
+    const snapshot =
+      Array.isArray(bill.versions) && bill.versions.length > 0
+        ? bill.versions[bill.versions.length - 1]
+        : null;
+    const buffer = await generateFinalBillPdf({ bill, snapshot, logoPath });
+    const safeCode = String(bill.invoiceNumber || bill.code || "FinalBill").replace(/[^A-Z0-9-]/gi, "");
+    return [
+      {
+        filename: `${safeCode}.pdf`,
+        content: buffer,
+        contentType: "application/pdf",
+      },
+    ];
+  }
+
   if (job.attachmentType !== "QUOTATION_PDF" || !job.quotationId) {
     return [];
   }
@@ -40,7 +67,6 @@ async function resolveAttachmentBuffer(job) {
     throw new Error("Quotation PDF attachment is only allowed for APPROVED quotations");
   }
   const general = await loadGeneralSettings();
-  const logoPath = path.resolve(process.cwd(), "..", "frontend", "public", "images", "logo.png");
   const buffer = await generateQuotationPdf({
     quote,
     snapshot: snapshot || quote,
@@ -170,6 +196,7 @@ export async function enqueueEmailJob({
   quotationId,
   workId,
   paymentId,
+  billId,
   attachmentType = "NONE",
   attachmentVersion,
   scheduledAt,
@@ -229,6 +256,7 @@ export async function enqueueEmailJob({
     quotationId,
     workId,
     paymentId,
+    billId,
     variables: mergedVars,
     subject: subjectOverride?.trim() || rendered.subject,
     htmlBody: rendered.htmlBody,
@@ -369,6 +397,37 @@ export async function runScheduledAutomationScan() {
       processImmediately: false,
     });
     if (res.job && !res.deduplicated) queued += 1;
+  }
+
+  // 3. Payment Promises due in <= 24h or overdue (internal notifications without sensitive figures)
+  const in24Hours = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const openPromises = await PaymentPromise.find({
+    status: { $in: ["OPEN", "PARTIALLY_FULFILLED", "OVERDUE"] },
+    promisedDate: { $lte: in24Hours },
+  })
+    .limit(100)
+    .lean();
+
+  for (const prom of openPromises) {
+    const promisedDt = new Date(prom.promisedDate);
+    const missed = promisedDt < now;
+    if (missed && prom.status === "OPEN") {
+      await PaymentPromise.updateOne({ _id: prom._id }, { $set: { status: "OVERDUE" } });
+    }
+    const kind = missed ? "missed" : "upcoming";
+    await notifyOnce(`promise:${kind}:${prom._id}:${dayKey}`, {
+      title: missed ? "Missed payment promise date" : "Upcoming payment promise date",
+      description: `${prom.code} for ${prom.workCode || prom.clientName} (${prom.clientName})`,
+      category: "Work",
+      href: `/master-admin/work/${prom.workId}`,
+    });
+    if (prom.executionEmployeeId) {
+      await notifyEmployeeOnce(prom.executionEmployeeId, `promise-emp:${kind}:${prom._id}:${dayKey}`, {
+        title: missed ? "Follow up on missed payment promise" : "Payment promise reminder due",
+        description: `${prom.code} for ${prom.workCode || prom.clientName}`,
+        href: `/employee/tasks/${prom.workCode || prom.workId}`,
+      });
+    }
   }
 
   return { skipped: false, queued };

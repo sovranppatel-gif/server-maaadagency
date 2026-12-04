@@ -362,6 +362,40 @@ export const DEFAULT_EMAIL_TEMPLATES = [
     ],
     active: true,
   },
+  {
+    key: "FINAL_BILL_ISSUED",
+    name: "Final Bill / Invoice Issued",
+    category: "PAYMENT",
+    subject: "Invoice {{invoiceNumber}} for {{workCode}} — {{agencyName}}",
+    htmlBody: wrapEmailLayout({
+      badge: "Final Invoice",
+      title: "Invoice {{invoiceNumber}}",
+      bodyHtml: `<p>Dear <strong>{{clientName}}</strong>,</p>
+<p>{{customMessage}}</p>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="8" style="margin:16px 0;background:#fafafa;border:1px solid #e5e5e5;border-radius:8px;font-size:13px;">
+  <tr><td style="color:#737373;">Invoice Number</td><td style="font-weight:700;text-align:right;">{{invoiceNumber}}</td></tr>
+  <tr><td style="color:#737373;">Work Order</td><td style="font-weight:600;text-align:right;">{{workCode}}</td></tr>
+  <tr><td style="color:#737373;">Issue Date</td><td style="font-weight:600;text-align:right;">{{issueDate}}</td></tr>
+  <tr><td style="color:#737373;">Invoice Total</td><td style="font-weight:700;text-align:right;">{{grandTotal}}</td></tr>
+  <tr><td style="color:#737373;">Verified Paid</td><td style="font-weight:600;text-align:right;color:#15803d;">{{verifiedPaid}}</td></tr>
+  <tr><td style="color:#737373;">Outstanding Balance</td><td style="font-weight:700;text-align:right;color:#C5161D;">{{outstandingBalance}}</td></tr>
+</table>`,
+    }),
+    textBody:
+      "Dear {{clientName}},\n\n{{customMessage}}\n\nInvoice: {{invoiceNumber}}\nWork Order: {{workCode}}\nIssue Date: {{issueDate}}\nInvoice Total: {{grandTotal}}\nVerified Paid: {{verifiedPaid}}\nOutstanding Balance: {{outstandingBalance}}\n\nRegards,\n{{agencyName}}",
+    allowedVariables: [
+      "clientName",
+      "invoiceNumber",
+      "workCode",
+      "issueDate",
+      "grandTotal",
+      "verifiedPaid",
+      "outstandingBalance",
+      "customMessage",
+      "agencyName",
+    ],
+    active: true,
+  },
 ];
 
 export async function ensureDefaultTemplates() {

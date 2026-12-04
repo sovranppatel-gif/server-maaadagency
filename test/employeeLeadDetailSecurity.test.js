@@ -15,6 +15,8 @@ import { Lead } from "../src/models/Lead.js";
 import { LeadFollowUp } from "../src/models/LeadFollowUp.js";
 import { LeadVisit } from "../src/models/LeadVisit.js";
 import { Work } from "../src/models/Work.js";
+import { Client } from "../src/models/Client.js";
+import { Project } from "../src/models/Project.js";
 import { Notification } from "../src/models/Notification.js";
 
 const oid = () => new mongoose.Types.ObjectId();
@@ -204,6 +206,8 @@ test("Employee Lead Detail 15-point Security & Access Regression Suite", async (
   stub(User, "findById", (id) => makeChain(users[String(id)] ?? null));
   stub(User, "findOne", () => makeChain(null));
   stub(Employee, "findById", (id) => makeChain(employees[String(id)] ?? null));
+  stub(Client, "findById", () => makeChain(null));
+  stub(Project, "findById", () => makeChain(null));
   stub(Notification, "create", async (doc) => makeDoc({ _id: oid(), ...doc }));
   stub(Notification, "findOne", () => makeChain(null));
   stub(Lead, "exists", async (filter) => (String(filter._id) === String(leadId) && String(filter.assignedEmployeeId) === String(lead.assignedEmployeeId) ? { _id: leadId } : null));
