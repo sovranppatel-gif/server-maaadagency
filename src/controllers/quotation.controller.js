@@ -564,6 +564,19 @@ export const listQuotations = asyncHandler(async (req, res) => {
     filter.status = "SENT";
     filter.validUntil = { $gte: new Date(), $lte: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) };
   }
+  if (query.awaitingWorkAssignment === "true") {
+    const unassignedWorkIds = await Work.distinct("_id", {
+      $or: [{ status: "UNASSIGNED" }, { employeeId: null }],
+    });
+    const awaitingAssignmentFilter = {
+      $and: [
+        { $or: [{ status: "ACCEPTED" }, { customerDecisionStatus: "ACCEPTED" }] },
+        { $or: [{ convertedWorkId: null }, { convertedWorkId: { $in: unassignedWorkIds } }] },
+      ],
+    };
+    if (filter.$and) filter.$and.push(awaitingAssignmentFilter);
+    else filter.$and = [awaitingAssignmentFilter];
+  }
   if (query.search) {
     const pattern = new RegExp(escapeRegex(query.search), "i");
     const searchFilter = { $or: [

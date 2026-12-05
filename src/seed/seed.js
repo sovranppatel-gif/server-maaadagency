@@ -68,6 +68,12 @@ async function wipe() {
 }
 
 async function seed() {
+  if (
+    env.seedAdminPassword.length < 16 ||
+    /[<>]|your_|change-me|placeholder/i.test(env.seedAdminPassword)
+  ) {
+    throw new Error("Set a unique SEED_ADMIN_PASSWORD of at least 16 characters before seeding");
+  }
   await connectDB();
   if (FRESH) await wipe();
 
@@ -345,7 +351,7 @@ async function seed() {
   ]);
 
   logger.info("Seed complete");
-  logger.info(`Admin login: ${env.seedAdminEmail} / ${env.seedAdminPassword}`);
+  logger.info(`Admin account created for ${env.seedAdminEmail}; use the configured seed password`);
 
   await disconnectDB();
 }

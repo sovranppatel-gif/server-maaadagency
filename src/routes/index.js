@@ -20,6 +20,9 @@ import communicationRoutes from "./communication.routes.js";
 import paymentRoutes from "./payment.routes.js";
 import chatRoutes from "./chat.routes.js";
 import finalBillRoutes from "./finalBill.routes.js";
+import receiptRoutes from "./receipt.routes.js";
+import clientFinanceRoutes from "./clientFinance.routes.js";
+import reportRoutes from "./report.routes.js";
 
 const router = Router();
 
@@ -51,5 +54,8 @@ router.use("/communications", communicationRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/chat", chatRoutes);
 router.use("/bills", finalBillRoutes);
+router.use("/receipts", receiptRoutes);
+router.use("/client-finances", clientFinanceRoutes);
+router.use("/reports", reportRoutes);
 
 export default router;

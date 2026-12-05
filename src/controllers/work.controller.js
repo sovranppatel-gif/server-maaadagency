@@ -70,7 +70,17 @@ function assertTransition(work, next) {
 
 function buildFilter(query) {
   const filter = {};
-  const { search, status, priority, employeeId, clientId, leadId, upcomingOnly } = query;
+  const {
+    search,
+    status,
+    priority,
+    employeeId,
+    clientId,
+    leadId,
+    upcomingOnly,
+    deadlineExtensionStatus,
+    blockerStatus,
+  } = query;
 
   if (search) {
     const rx = new RegExp(escapeRegex(search), "i");
@@ -80,6 +90,8 @@ function buildFilter(query) {
   if (priority && priority !== "All") filter.priority = priority;
   if (clientId) filter.clientId = clientId;
   if (leadId) filter.leadId = isObjectId(leadId) ? leadId : { $in: [] };
+  if (deadlineExtensionStatus) filter.deadlineExtensions = { $elemMatch: { status: deadlineExtensionStatus } };
+  if (blockerStatus) filter["blocker.status"] = blockerStatus;
   if (upcomingOnly === "true") {
     filter.deadline = { $gte: new Date() };
     filter.status = { $nin: ["APPROVED", "COMPLETED"] };

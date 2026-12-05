@@ -13,6 +13,7 @@
     "start": "node --env-file=.env src/server.js",
     "seed": "node --env-file=.env src/seed/seed.js",
     "seed:fresh": "node --env-file=.env src/seed/seed.js --fresh",
+    "seed:payment-demo": "node --env-file=.env src/seed/seedPaymentDemo.js",
     "test": "node --test \"test/**/*.test.js\""
   },
   "dependencies": {

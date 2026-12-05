@@ -127,6 +127,7 @@ const finalBillSchema = new mongoose.Schema(
       stateCode: { type: String, default: "" },
       billingEmail: { type: String, default: "" },
       billingPhone: { type: String, default: "" },
+      logoAssetId: { type: mongoose.Schema.Types.ObjectId, ref: "FileAsset" },
     },
     customerDetails: {
       name: { type: String, required: true },

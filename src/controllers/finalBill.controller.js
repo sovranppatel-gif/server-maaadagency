@@ -1,7 +1,8 @@
-import path from "path";
+import fs from "node:fs/promises";
 import { Client } from "../models/Client.js";
 import { Counter } from "../models/Counter.js";
 import { Employee } from "../models/Employee.js";
+import { FileAsset } from "../models/FileAsset.js";
 import { FinalBill } from "../models/FinalBill.js";
 import { PaymentRecord } from "../models/PaymentRecord.js";
 import { Quotation } from "../models/Quotation.js";
@@ -13,38 +14,15 @@ import { formatCurrencyINR } from "../services/emailTemplate.service.js";
 import { generateFinalBillPdf } from "../services/finalBillPdf.service.js";
 import { notify, notifyEmployee } from "../services/notification.service.js";
 import { calculateQuotationTotals } from "../services/quotationMath.js";
-import { loadGeneralSettings } from "../services/settings.service.js";
+import { BILLING_SETTINGS_KEY, loadAgencyBillingDetails, resolveBillingLogoPath } from "../services/billingSettings.service.js";
 import { calculatePaymentRecordAmounts } from "../services/financialCalculation.service.js";
 import { quoteMilestoneFilter } from "../services/paymentSchedule.service.js";
+import { computeVerifiedPaymentSnapshot } from "../services/finalBillPaymentSnapshot.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { sendCreated, sendSuccess } from "../utils/apiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { byIdOrCode } from "../utils/query.js";
-
-const BILLING_SETTINGS_KEY = "billing.config";
-
-async function loadAgencyBillingDetails() {
-  const [general, stored] = await Promise.all([
-    loadGeneralSettings(),
-    Setting.get(BILLING_SETTINGS_KEY, {}),
-  ]);
-  const s = stored || {};
-  const details = {
-    agencyName: general.agencyName || "Maa Ad Agency",
-    legalName: s.legalName || "",
-    registeredAddress: s.registeredAddress || "",
-    gstin: s.gstin || "",
-    stateCode: s.stateCode || "",
-    billingEmail: s.billingEmail || general.supportEmail || "",
-    billingPhone: s.billingPhone || general.supportPhone || "",
-    defaultPaymentTerms: s.defaultPaymentTerms || "Payment due upon receipt unless agreed otherwise in writing.",
-  };
-  const missingTaxFields = [];
-  if (!details.legalName) missingTaxFields.push("Agency legal name");
-  if (!details.registeredAddress) missingTaxFields.push("Registered billing address");
-  if (!details.gstin) missingTaxFields.push("Agency GSTIN");
-  return { details, missingTaxFields };
-}
+import { buildMeta, byIdOrCode, escapeRegex, getPagination } from "../utils/query.js";
+import { q } from "../middleware/validate.js";
 
 async function resolveWorkAccess(req, workIdOrCode) {
   const work = await Work.findOne(byIdOrCode(workIdOrCode));
@@ -64,53 +42,6 @@ async function resolveWorkAccess(req, workIdOrCode) {
     return { work, accessLevel: "SALES_READONLY", employee: emp };
   }
   throw ApiError.forbidden("You do not have access to this work order");
-}
-
-async function computeVerifiedPaymentSnapshot(workId, grandTotalPaise) {
-  const work = await Work.findById(workId).select("_id quotationId quotationVersion").lean();
-  const quotationMilestones = work ? quoteMilestoneFilter(work) : null;
-  const records = await PaymentRecord.find({
-    status: { $ne: "CANCELLED" },
-    $or: [{ workId }, ...(quotationMilestones ? [quotationMilestones] : [])],
-  })
-    .sort({ createdAt: 1 })
-    .lean();
-
-  let verifiedPaidPaise = 0;
-  const references = [];
-  for (const r of records) {
-    const amounts = calculatePaymentRecordAmounts(r);
-    verifiedPaidPaise += amounts.verifiedReceivedPaise;
-    if (amounts.legacyVerifiedPaise > 0) {
-      references.push({
-        paymentCode: r.code,
-        method: r.paymentMethod,
-        referenceId: r.referenceId || "Verified",
-        amountPaise: amounts.legacyVerifiedPaise,
-        paymentDate: r.paymentDate,
-      });
-    }
-    const txs = Array.isArray(r.transactions) ? r.transactions : [];
-    for (const tx of txs.filter((item) => item.verificationStatus === "VERIFIED")) {
-      references.push({
-        paymentCode: r.code,
-        method: tx.paymentMethod || r.paymentMethod,
-        referenceId: tx.referenceId || (tx.entryType === "REVERSAL" ? "Reversed" : "Verified"),
-        amountPaise: tx.entryType === "REVERSAL" ? -Number(tx.amountPaise || 0) : Number(tx.amountPaise || 0),
-        paymentDate: tx.paymentDate || r.paymentDate,
-      });
-    }
-  }
-
-  const outstandingBalancePaise = Math.max(0, Number(grandTotalPaise || 0) - verifiedPaidPaise);
-  const paymentStatusLabel =
-    outstandingBalancePaise === 0 && Number(grandTotalPaise || 0) > 0
-      ? "FULLY_PAID"
-      : verifiedPaidPaise > 0
-        ? "PARTIALLY_PAID"
-        : "UNPAID";
-
-  return { verifiedPaidPaise, outstandingBalancePaise, paymentStatusLabel, references };
 }
 
 function buildTotalsWithTaxSplit(lineItems, taxMode) {
@@ -135,6 +66,174 @@ function buildTotalsWithTaxSplit(lineItems, taxMode) {
     },
   };
 }
+
+function billCreditNotesPaise(bill) {
+  return (bill.creditNotes || []).reduce((total, note) => total + Number(note.amountPaise || 0), 0);
+}
+
+function paymentBelongsToWork(record, work) {
+  if (String(record.workId || "") === String(work._id)) return true;
+  if (record.workId || !work.quotationId || String(record.quotationId || "") !== String(work.quotationId)) return false;
+  return record.quotationVersion == null || work.quotationVersion == null ||
+    Number(record.quotationVersion) === Number(work.quotationVersion);
+}
+
+function buildInvoicePaymentState(bill, work, records) {
+  let verifiedPaidPaise = 0;
+  let overdueAmountPaise = 0;
+  const paymentReferences = [];
+  const now = new Date();
+  for (const record of records.filter((entry) => paymentBelongsToWork(entry, work) && entry.status !== "CANCELLED")) {
+    const amounts = calculatePaymentRecordAmounts(record, now);
+    verifiedPaidPaise += amounts.verifiedReceivedPaise;
+    const dueDate = record.dueDate ? new Date(record.dueDate) : null;
+    if (amounts.remainingPaise > 0 && dueDate && !Number.isNaN(dueDate.getTime()) && dueDate < now) {
+      overdueAmountPaise += amounts.remainingPaise;
+    }
+    if (amounts.legacyVerifiedPaise > 0) {
+      paymentReferences.push({
+        paymentCode: record.code,
+        method: record.paymentMethod,
+        referenceId: record.referenceId || "Verified",
+        amountPaise: amounts.legacyVerifiedPaise,
+        paymentDate: record.paymentDate,
+      });
+    }
+    for (const transaction of (record.transactions || []).filter((entry) => entry.verificationStatus === "VERIFIED")) {
+      paymentReferences.push({
+        paymentCode: record.code,
+        method: transaction.paymentMethod || record.paymentMethod,
+        referenceId: transaction.referenceId || (transaction.entryType === "REVERSAL" ? "Reversed" : "Verified"),
+        amountPaise: transaction.entryType === "REVERSAL" ? -Number(transaction.amountPaise || 0) : Number(transaction.amountPaise || 0),
+        paymentDate: transaction.paymentDate || record.paymentDate,
+      });
+    }
+  }
+  const creditNotesPaise = billCreditNotesPaise(bill);
+  const adjustedTotalPaise = Math.max(0, Number(bill.totals?.grandTotalPaise || 0) - creditNotesPaise);
+  const outstandingBalancePaise = Math.max(0, adjustedTotalPaise - verifiedPaidPaise);
+  const paymentStatusLabel = outstandingBalancePaise === 0 && Number(bill.totals?.grandTotalPaise || 0) > 0
+    ? "FULLY_PAID"
+    : verifiedPaidPaise > 0
+      ? "PARTIALLY_PAID"
+      : "UNPAID";
+  const { _id, ...billData } = bill;
+  return {
+    id: String(_id),
+    ...billData,
+    verifiedPaidPaise,
+    creditNotesPaise,
+    adjustedTotalPaise,
+    outstandingBalancePaise,
+    paymentStatusLabel,
+    overdueAmountPaise,
+    paymentReferences,
+  };
+}
+
+async function loadInvoicePaymentState(bill) {
+  const work = await Work.findById(bill.workId).select("_id quotationId quotationVersion").lean();
+  if (!work) {
+    const { _id, ...billData } = bill;
+    return { id: String(_id), ...billData, workMissing: true };
+  }
+  const quotationMilestones = quoteMilestoneFilter(work);
+  const records = await PaymentRecord.find({
+    status: { $ne: "CANCELLED" },
+    $or: [{ workId: work._id }, ...(quotationMilestones ? [quotationMilestones] : [])],
+  }).lean();
+  return buildInvoicePaymentState(bill, work, records);
+}
+
+export const listFinalBills = asyncHandler(async (req, res) => {
+  const query = q(req);
+  const { page, limit, skip } = getPagination(query, { defaultLimit: 25 });
+  const filter = {};
+  if (query.clientId) filter.clientId = query.clientId;
+  if (query.status) filter.status = query.status;
+  if (query.paymentStatus) filter.paymentStatusLabel = query.paymentStatus;
+  if (query.from || query.to) {
+    filter.issueDate = {};
+    if (query.from) filter.issueDate.$gte = new Date(`${query.from}T00:00:00.000Z`);
+    if (query.to) filter.issueDate.$lte = new Date(`${query.to}T23:59:59.999Z`);
+  }
+  if (query.search) {
+    const search = new RegExp(escapeRegex(query.search), "i");
+    filter.$or = [
+      { code: search },
+      { invoiceNumber: search },
+      { clientName: search },
+      { workCode: search },
+      { quotationNumber: search },
+    ];
+  }
+
+  const [bills, total, summary] = await Promise.all([
+    FinalBill.find(filter).sort({ issueDate: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
+    FinalBill.countDocuments(filter),
+    FinalBill.aggregate([
+      { $match: { status: { $ne: "CANCELLED" }, ...(query.clientId ? { clientId: query.clientId } : {}) } },
+      {
+        $group: {
+          _id: null,
+          totalInvoices: { $sum: 1 },
+          pendingApproval: { $sum: { $cond: [{ $eq: ["$status", "PENDING_APPROVAL"] }, 1, 0] } },
+          issuedInvoices: { $sum: { $cond: [{ $in: ["$status", ["ISSUED", "SENT"]] }, 1, 0] } },
+          invoiceValuePaise: { $sum: "$totals.grandTotalPaise" },
+          verifiedPaidPaise: { $sum: "$verifiedPaidPaise" },
+          outstandingBalancePaise: { $sum: "$outstandingBalancePaise" },
+        },
+      },
+    ]),
+  ]);
+  const enriched = await Promise.all(bills.map((bill) => loadInvoicePaymentState(bill)));
+  const overview = summary[0] || {
+    totalInvoices: 0,
+    pendingApproval: 0,
+    issuedInvoices: 0,
+    invoiceValuePaise: 0,
+    verifiedPaidPaise: 0,
+    outstandingBalancePaise: 0,
+  };
+  return sendSuccess(res, { items: enriched, summary: overview }, { meta: buildMeta({ page, limit, total }) });
+});
+
+export const getFinalBill = asyncHandler(async (req, res) => {
+  const bill = await FinalBill.findOne({
+    $or: [byIdOrCode(req.params.id), { invoiceNumber: String(req.params.id).toUpperCase() }],
+  }).lean();
+  if (!bill) throw ApiError.notFound("Invoice not found");
+  const [invoice, work, client, quotation] = await Promise.all([
+    loadInvoicePaymentState(bill),
+    Work.findById(bill.workId).select("code title service status deadline employeeId salesEmployeeId").lean(),
+    Client.findById(bill.clientId).select("name company email phone billingAddress").lean(),
+    bill.quotationId ? Quotation.findById(bill.quotationId).select("quotationNumber version status").lean() : null,
+  ]);
+  const paymentRecords = await PaymentRecord.find({
+    status: { $ne: "CANCELLED" },
+    $or: [
+      { workId: bill.workId },
+      ...(work && quoteMilestoneFilter({ ...work, _id: bill.workId, quotationId: bill.quotationId, quotationVersion: bill.quotationVersion })
+        ? [quoteMilestoneFilter({ ...work, _id: bill.workId, quotationId: bill.quotationId, quotationVersion: bill.quotationVersion })]
+        : []),
+    ],
+  }).sort({ createdAt: -1 }).lean();
+  return sendSuccess(res, {
+    invoice,
+    work,
+    client,
+    quotation,
+    paymentHistory: paymentRecords.map((record) => ({
+      id: String(record._id),
+      code: record.code,
+      milestone: record.paymentMilestone,
+      amountDuePaise: record.amountDuePaise,
+      dueDate: record.dueDate,
+      transactions: record.transactions,
+      auditHistory: record.auditHistory,
+    })),
+  });
+});
 
 function createBillSnapshot(bill) {
   return {
@@ -176,6 +275,33 @@ export const updateBillingSettings = asyncHandler(async (req, res) => {
   return sendSuccess(res, { settings: details, missingTaxFields });
 });
 
+export const uploadBillingLogo = asyncHandler(async (req, res) => {
+  if (!req.file) throw ApiError.badRequest("A PNG or JPEG logo file is required");
+  if (!["image/png", "image/jpeg"].includes(req.file.mimetype)) {
+    await fs.unlink(req.file.path);
+    throw ApiError.badRequest("Billing logo must be a PNG or JPEG image");
+  }
+  const asset = new FileAsset({
+    name: req.file.originalname.split(/[\\/]/).pop().slice(0, 120) || "billing-logo",
+    storedName: req.file.filename,
+    url: "",
+    type: "image",
+    category: "Documents",
+    size: `${Math.max(1, Math.round(req.file.size / 1024))} KB`,
+    bytes: req.file.size,
+    mimeType: req.file.mimetype,
+    isPublic: true,
+    uploadedBy: req.user.name || "Master Admin",
+    uploadedById: req.user._id,
+  });
+  asset.url = `/api/files/${String(asset._id)}/download`;
+  await asset.save();
+  const current = (await Setting.get(BILLING_SETTINGS_KEY, {})) || {};
+  await Setting.put(BILLING_SETTINGS_KEY, { ...current, logoAssetId: asset._id }, req.user._id);
+  const { details, missingTaxFields } = await loadAgencyBillingDetails();
+  return sendCreated(res, { settings: details, missingTaxFields });
+});
+
 /** GET /api/bills/work/:workId — Load existing active bill OR auto-filled draft suggestion. */
 export const getWorkBill = asyncHandler(async (req, res) => {
   const { work, accessLevel } = await resolveWorkAccess(req, req.params.workId);
@@ -191,7 +317,11 @@ export const getWorkBill = asyncHandler(async (req, res) => {
   let bill = await FinalBill.findOne({ workId: work._id, status: { $ne: "CANCELLED" } });
   if (bill) {
     // Re-sync verified payment snapshot without silently mutating issued line items
-    const pmtSnap = await computeVerifiedPaymentSnapshot(work._id, bill.totals?.grandTotalPaise || 0);
+    const pmtSnap = await computeVerifiedPaymentSnapshot(
+      work._id,
+      bill.totals?.grandTotalPaise || 0,
+      bill.creditNotes
+    );
     if (
       bill.verifiedPaidPaise !== pmtSnap.verifiedPaidPaise ||
       bill.outstandingBalancePaise !== pmtSnap.outstandingBalancePaise
@@ -517,7 +647,11 @@ export const issueFinalBill = asyncHandler(async (req, res) => {
   }
 
   bill.agencyDetails = agencyDetails;
-  const pmtSnap = await computeVerifiedPaymentSnapshot(bill.workId, bill.totals?.grandTotalPaise || 0);
+  const pmtSnap = await computeVerifiedPaymentSnapshot(
+    bill.workId,
+    bill.totals?.grandTotalPaise || 0,
+    bill.creditNotes
+  );
   bill.verifiedPaidPaise = pmtSnap.verifiedPaidPaise;
   bill.outstandingBalancePaise = pmtSnap.outstandingBalancePaise;
   bill.paymentStatusLabel = pmtSnap.paymentStatusLabel;
@@ -609,7 +743,7 @@ export const getFinalBillPdf = asyncHandler(async (req, res) => {
     Array.isArray(bill.versions) && bill.versions.length > 0
       ? bill.versions[bill.versions.length - 1]
       : null;
-  const logoPath = path.resolve(process.cwd(), "..", "frontend", "public", "images", "logo.png");
+  const logoPath = await resolveBillingLogoPath(bill.agencyDetails);
   const output = await generateFinalBillPdf({ bill, snapshot, logoPath });
   const safeCode = String(bill.invoiceNumber || bill.code || "FinalBill").replace(/[^A-Z0-9-]/gi, "");
 

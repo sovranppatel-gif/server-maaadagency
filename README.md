@@ -26,12 +26,16 @@ CLIENT → WhatsApp → Cloud API webhook → intake bot → Lead
 ```bash
 cd server
 npm install
-cp .env.example .env          # then fill in the values
-npm run seed:fresh            # load demo data
+# Copy .env.example to .env manually, then configure local-only values.
 npm run dev                   # http://localhost:5000
 ```
 
 Verify: `curl http://localhost:5000/api/health`
+
+For isolated payment demo data, see [STAGING_CHECKLIST.md](./STAGING_CHECKLIST.md)
+and use only `npm run seed:payment-demo` with the exact guarded local
+`payment_demo_06d` URI. Never run `seed:fresh` against a shared or production
+database.
 
 ## Deploy the API to Vercel
 
@@ -39,16 +43,20 @@ Create a separate Vercel project for this folder and set its **Root Directory**
 to `server`. Vercel uses the root `server.js` entrypoint; the local
 long-running process in `src/server.js` remains available for development.
 
-Add these environment variables in the Vercel project for Preview and
-Production:
+Add these environment variables in the Vercel project for Preview and staging.
+Use distinct values in each environment:
 
 ```text
 NODE_ENV=production
-MONGODB_URI=<your MongoDB Atlas connection string>
-JWT_ACCESS_SECRET=<random value, at least 16 characters>
-JWT_REFRESH_SECRET=<different random value, at least 16 characters>
+MONGO_URI=<staging-only MongoDB Atlas connection string>
+JWT_ACCESS_SECRET=<unique random staging value>
+JWT_REFRESH_SECRET=<different unique random staging value>
 CLIENT_ORIGIN=https://<your-frontend-domain>
 ```
+
+Use the placeholders in [`.env.staging.example`](./.env.staging.example);
+never commit populated environment files or copy production credentials into
+staging.
 
 Add the WhatsApp and seed variables as needed. The API is available at
 `https://<server-project>.vercel.app/api/health`.
@@ -58,13 +66,11 @@ not started by the Vercel entrypoint. The current upload route uses temporary
 `/tmp` storage on Vercel, so files are not durable; use Vercel Blob, S3, or
 another object store before relying on production uploads.
 
-The seeder creates a Master Admin account only. Employee login accounts must be
-created by a Master Admin from the employee profile; the one-time setup link
-must be shared privately.
-
-| Role         | Email                           | Password         |
-| ------------ | ------------------------------- | ---------------- |
-| MASTER_ADMIN | `admin@maaadagency.com`         | `Admin@12345`    |
+The seeder creates a Master Admin account only. Set a unique
+`SEED_ADMIN_PASSWORD` of at least 16 characters before running it; the seeder
+does not log the password. Employee login accounts must be created by a Master
+Admin from the employee profile, and the one-time setup link must be shared
+privately.
 
 ## Project layout
 

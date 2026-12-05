@@ -20,6 +20,7 @@ import { generateFinalBillPdf } from "./finalBillPdf.service.js";
 import { generateQuotationPdf } from "./quotationPdf.js";
 import { notifyEmployeeOnce, notifyOnce } from "./notification.service.js";
 import { loadGeneralSettings } from "./settings.service.js";
+import { resolveBillingLogoPath } from "./billingSettings.service.js";
 
 const RETRY_DELAY_MINUTES = [5, 30, 120];
 
@@ -41,7 +42,8 @@ async function resolveAttachmentBuffer(job) {
       Array.isArray(bill.versions) && bill.versions.length > 0
         ? bill.versions[bill.versions.length - 1]
         : null;
-    const buffer = await generateFinalBillPdf({ bill, snapshot, logoPath });
+    const billingLogoPath = await resolveBillingLogoPath(bill.agencyDetails);
+    const buffer = await generateFinalBillPdf({ bill, snapshot, logoPath: billingLogoPath });
     const safeCode = String(bill.invoiceNumber || bill.code || "FinalBill").replace(/[^A-Z0-9-]/gi, "");
     return [
       {

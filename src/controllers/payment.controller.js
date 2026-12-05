@@ -27,6 +27,7 @@ import {
   reserveWorkScheduleDelta,
 } from "../services/paymentSchedule.service.js";
 import { getPaymentDashboard } from "../services/paymentDashboard.service.js";
+import { syncFinalBillPaymentSnapshot } from "../services/finalBillPaymentSnapshot.service.js";
 import { UPLOAD_ROOT } from "../middleware/upload.js";
 import { ApiError } from "../utils/ApiError.js";
 import { sendCreated, sendSuccess } from "../utils/apiResponse.js";
@@ -799,6 +800,7 @@ export const recordPaymentTransaction = asyncHandler(async (req, res) => {
     await applyVerifiedPaymentToPromise(transaction.linkedPromiseId, req.user, String(transaction._id));
   }
   if (verifyImmediately) {
+    await syncFinalBillPaymentSnapshot(record.workId);
     await notify({
       title: record.status === "PAID" ? "Payment verified in full" : "Payment verified",
       description: `${record.clientName} milestone payment verified (${record.code})`,
@@ -954,6 +956,7 @@ export const verifyPaymentTransaction = asyncHandler(async (req, res) => {
         if (isVerify && tx.linkedPromiseId) {
           await applyVerifiedPaymentToPromise(tx.linkedPromiseId, req.user, String(tx._id));
         }
+        if (isVerify) await syncFinalBillPaymentSnapshot(record.workId);
         return sendSuccess(res, record.toJSON());
       }
       throw ApiError.conflict("This payment transaction has already been reviewed; submit a new transaction to correct it");
@@ -998,6 +1001,7 @@ export const verifyPaymentTransaction = asyncHandler(async (req, res) => {
       String(tx._id)
     );
   }
+  if (isVerify) await syncFinalBillPaymentSnapshot(record.workId);
 
   if (record.executionEmployeeId) {
     await notifyEmployee(record.executionEmployeeId, {
@@ -1033,6 +1037,7 @@ export const reversePaymentTransaction = asyncHandler(async (req, res) => {
         if (priorReversal.linkedPromiseId) {
           await applyVerifiedPaymentToPromise(priorReversal.linkedPromiseId, req.user, String(priorReversal._id));
         }
+        await syncFinalBillPaymentSnapshot(record.workId);
         return sendSuccess(res, record.toJSON());
       }
       throw ApiError.conflict("Idempotency key was already used for a different payment transaction");
@@ -1095,6 +1100,7 @@ export const reversePaymentTransaction = asyncHandler(async (req, res) => {
   if (reversal?.linkedPromiseId) {
     await applyVerifiedPaymentToPromise(reversal.linkedPromiseId, req.user, String(reversal._id));
   }
+  await syncFinalBillPaymentSnapshot(record.workId);
   return sendSuccess(res, record.toJSON());
 });
 

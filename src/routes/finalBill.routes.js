@@ -3,6 +3,7 @@ import * as ctrl from "../controllers/finalBill.controller.js";
 import { authorize, protect } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { finalBillSchemas } from "../validators/index.js";
+import { upload } from "../middleware/upload.js";
 
 const router = Router();
 
@@ -16,7 +17,10 @@ router.patch(
   validate({ body: finalBillSchemas.agencyBillingSettings }),
   ctrl.updateBillingSettings
 );
+router.post("/billing-logo", authorize("MASTER_ADMIN"), upload.single("logo"), ctrl.uploadBillingLogo);
 
+router.get("/", authorize("MASTER_ADMIN"), validate({ query: finalBillSchemas.list }), ctrl.listFinalBills);
+router.get("/:id", authorize("MASTER_ADMIN"), ctrl.getFinalBill);
 router.get("/work/:workId", ctrl.getWorkBill);
 router.post("/", validate({ body: finalBillSchemas.upsert }), ctrl.upsertFinalBill);
 router.post("/:id/submit", validate({ body: finalBillSchemas.submit }), ctrl.submitFinalBill);

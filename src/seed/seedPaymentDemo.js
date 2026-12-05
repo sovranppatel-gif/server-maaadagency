@@ -6,6 +6,7 @@ import { Employee } from "../models/Employee.js";
 import { FileAsset } from "../models/FileAsset.js";
 import { FinalBill } from "../models/FinalBill.js";
 import { PaymentRecord } from "../models/PaymentRecord.js";
+import { PaymentReceipt } from "../models/PaymentReceipt.js";
 import { User } from "../models/User.js";
 import { Work } from "../models/Work.js";
 import { UPLOAD_ROOT } from "../middleware/upload.js";
@@ -240,7 +241,42 @@ async function main() {
     }
   }
 
-  console.log(`Seeded ${definitions.length} synthetic work accounts in ${mongoose.connection.db.databaseName}`);
+  const demoPayments = await PaymentRecord.find({ sourceKey: /^phase06d-demo-payment:/ });
+  let receiptsCreated = 0;
+  for (const payment of demoPayments) {
+    for (const transaction of payment.transactions) {
+      if (transaction.entryType !== "PAYMENT" || transaction.verificationStatus !== "VERIFIED") continue;
+      const existing = await PaymentReceipt.exists({
+        paymentRecordId: payment._id,
+        paymentTransactionId: transaction._id,
+      });
+      if (existing) continue;
+      await PaymentReceipt.create({
+        receiptNumber: `RCP-DEMO-${transaction._id}`,
+        paymentRecordId: payment._id,
+        paymentTransactionId: transaction._id,
+        clientId: payment.clientId,
+        clientName: payment.clientName,
+        workId: payment.workId,
+        workCode: payment.workCode,
+        amountPaise: transaction.amountPaise,
+        paymentMethod: transaction.paymentMethod,
+        paymentDate: transaction.paymentDate,
+        referenceId: transaction.referenceId,
+        verifiedByName: transaction.verifiedByName,
+        verifiedAt: transaction.verifiedAt,
+        agencyDetails: { agencyName: "DEMO Billing" },
+        issuedBy: admin._id,
+        issuedByName: admin.name,
+        issuedAt: transaction.verifiedAt || new Date(),
+      });
+      receiptsCreated += 1;
+    }
+  }
+
+  console.log(
+    `Seeded ${definitions.length} synthetic work accounts and ${receiptsCreated} receipts in ${mongoose.connection.db.databaseName}`
+  );
   await mongoose.disconnect();
 }
 

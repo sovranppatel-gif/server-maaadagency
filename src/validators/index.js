@@ -242,6 +242,8 @@ export const workSchemas = {
     clientId: z.string().optional(),
     leadId: z.string().optional(),
     upcomingOnly: z.enum(["true", "false"]).optional(),
+    deadlineExtensionStatus: z.enum(["PENDING", "APPROVED", "REJECTED"]).optional(),
+    blockerStatus: z.enum(["ACTIVE", "RESOLVED"]).optional(),
   }),
   create: z.object({
     leadId: objectIdish.optional(),
@@ -497,6 +499,7 @@ export const quotationSchemas = {
     status: z.enum([...QUOTATION_STATUSES, "All"]).optional(),
     leadId: z.string().optional(),
     expiringOnly: z.enum(["true", "false"]).optional(),
+    awaitingWorkAssignment: z.enum(["true", "false"]).optional(),
   }),
   create: z.object({
     leadId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
@@ -944,6 +947,27 @@ export const paymentSchemas = {
 };
 
 export const finalBillSchemas = {
+  list: paginationQuery.extend({
+    search: z.string().trim().max(120).optional(),
+    clientId: objectIdish.optional(),
+    status: z.enum([
+      "DRAFT",
+      "PENDING_APPROVAL",
+      "CHANGES_REQUESTED",
+      "APPROVED",
+      "ISSUED",
+      "SENT",
+      "CANCELLED",
+    ]).optional(),
+    paymentStatus: z.enum(["UNPAID", "PARTIALLY_PAID", "FULLY_PAID"]).optional(),
+    overdueOnly: z.enum(["true", "false"]).transform((value) => value === "true").optional().default(false),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+  }).superRefine((query, context) => {
+    if (query.from && query.to && query.from > query.to) {
+      context.addIssue({ code: "custom", path: ["to"], message: "End date must be on or after start date" });
+    }
+  }),
   lineItem: z.object({
     serviceId: objectIdish.optional(),
     serviceName: z.string().trim().min(1).max(160),
@@ -1004,7 +1028,89 @@ export const finalBillSchemas = {
     stateCode: z.string().trim().max(20).optional().default(""),
     billingEmail: z.string().trim().email().max(254).optional().or(z.literal("")),
     billingPhone: z.string().trim().max(40).optional().default(""),
+    logoAssetId: objectIdish.optional().or(z.literal("")),
     defaultPaymentTerms: z.string().trim().max(1000).optional().default(""),
+  }),
+};
+
+export const receiptSchemas = {
+  list: paginationQuery.extend({
+    search: z.string().trim().max(120).optional(),
+    status: z.enum(["ISSUED", "PARTIALLY_REVERSED", "REVERSED"]).optional(),
+  }),
+  transactionParams: z.object({
+    paymentId: objectIdish,
+    transactionId: objectIdish,
+  }),
+  idParam: z.object({ id: objectIdish }),
+};
+
+export const clientFinanceSchemas = {
+  list: paginationQuery.extend({
+    search: z.string().trim().max(120).optional(),
+    status: z.enum(["OVERDUE", "FOLLOW_UP", "OUTSTANDING", "CLEAR"]).optional(),
+    overdueOnly: z.enum(["true", "false"]).transform((value) => value === "true").optional().default(false),
+    outstandingOnly: z.enum(["true", "false"]).transform((value) => value === "true").optional().default(false),
+    sort: z.enum(["outstanding-desc", "overdue-desc", "name-asc", "recent-desc"]).optional().default("outstanding-desc"),
+  }),
+  clientParam: z.object({ clientId: z.string().trim().min(1).max(80) }),
+  statement: z.object({
+    format: z.enum(["csv", "pdf"]).default("csv"),
+  }),
+};
+
+export const analyticsSchemas = {
+  query: z.object({
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+  }).superRefine((query, context) => {
+    if (query.from && query.to && query.from > query.to) {
+      context.addIssue({ code: "custom", path: ["to"], message: "End date must be on or after start date" });
+    }
+  }),
+  dashboard: z.object({
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+  }).superRefine((query, context) => {
+    if (query.from && query.to && query.from > query.to) {
+      context.addIssue({ code: "custom", path: ["to"], message: "End date must be on or after start date" });
+      return;
+    }
+    if (query.from && query.to) {
+      const start = new Date(`${query.from}T00:00:00Z`);
+      const end = new Date(`${query.to}T00:00:00Z`);
+      if ((end.getTime() - start.getTime()) / 86_400_000 > 366) {
+        context.addIssue({ code: "custom", path: ["to"], message: "Dashboard date range cannot exceed 366 days" });
+      }
+    }
+  }),
+};
+
+export const reportSchemas = {
+  params: z.object({
+    reportType: z.enum([
+      "leads",
+      "quotations",
+      "work",
+      "payments",
+      "promises",
+      "invoices",
+      "client-balances",
+      "employee-performance",
+    ]),
+  }),
+  query: z.object({
+    format: z.enum(["csv", "xlsx"]).default("csv"),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    search: z.string().trim().max(120).optional(),
+    status: z.string().trim().max(60).optional(),
+    clientId: objectIdish.optional(),
+    employeeId: objectIdish.optional(),
+  }).superRefine((query, context) => {
+    if (query.from && query.to && query.from > query.to) {
+      context.addIssue({ code: "custom", path: ["to"], message: "End date must be on or after start date" });
+    }
   }),
 };
 

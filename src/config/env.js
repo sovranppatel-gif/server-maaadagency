@@ -5,19 +5,39 @@ const required = (name, fallback = null) => {
   throw new Error(`Missing required environment variable: ${name}`);
 };
 
+const isProduction = process.env.NODE_ENV === "production";
+const jwtAccessSecret = required(
+  "JWT_ACCESS_SECRET",
+  isProduction ? null : "dev-only-change-me-use-strong-secret-in-production"
+);
+const jwtRefreshSecret = required(
+  "JWT_REFRESH_SECRET",
+  isProduction ? null : "dev-only-change-me-use-strong-secret-in-production"
+);
+const containsSecretPlaceholder = (value) => /[<>]|your_|change-me|placeholder/i.test(value);
+if (isProduction && (
+  jwtAccessSecret.length < 32 ||
+  jwtRefreshSecret.length < 32 ||
+  jwtAccessSecret === jwtRefreshSecret ||
+  containsSecretPlaceholder(jwtAccessSecret) ||
+  containsSecretPlaceholder(jwtRefreshSecret)
+)) {
+  throw new Error("Production JWT secrets must be distinct random values of at least 32 characters");
+}
+
 export const env = {
   port: Number(process.env.PORT) || 5000,
   nodeEnv: process.env.NODE_ENV || "development",
   mongoUri: required("MONGO_URI", "mongodb://127.0.0.1:27017/maaadagency"),
   clientOrigin: process.env.CLIENT_ORIGIN || "http://localhost:3000",
 
-  jwtAccessSecret: required("JWT_ACCESS_SECRET", "dev-only-change-me-use-strong-secret-in-production"),
-  jwtRefreshSecret: required("JWT_REFRESH_SECRET", "dev-only-change-me-use-strong-secret-in-production"),
+  jwtAccessSecret,
+  jwtRefreshSecret,
   jwtAccessExpiresIn: process.env.JWT_ACCESS_EXPIRES_IN || "15m",
   jwtRefreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN || "7d",
 
   seedAdminEmail: (process.env.SEED_ADMIN_EMAIL || "admin@maaadagency.com").toLowerCase().trim(),
-  seedAdminPassword: process.env.SEED_ADMIN_PASSWORD || "Admin@12345",
+  seedAdminPassword: process.env.SEED_ADMIN_PASSWORD || "",
 
   whatsappApiVersion: process.env.WHATSAPP_API_VERSION || "v21.0",
   whatsappPhoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || "",

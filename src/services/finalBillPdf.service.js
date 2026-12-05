@@ -149,6 +149,8 @@ export async function generateFinalBillPdf({ bill, snapshot, logoPath }) {
     summaryRows.push(["Tax Total", formatINR(doc.totals?.taxPaise)]);
   }
   summaryRows.push(["Invoice Grand Total", formatINR(doc.totals?.grandTotalPaise)]);
+  const creditNotesPaise = (bill.creditNotes || []).reduce((total, note) => total + Number(note.amountPaise || 0), 0);
+  if (creditNotesPaise > 0) summaryRows.push(["Credit Notes Issued", `- ${formatINR(creditNotesPaise)}`]);
   summaryRows.push(["Verified Payments Received", `- ${formatINR(bill.verifiedPaidPaise)}`]);
   summaryRows.push(["Balance Outstanding", formatINR(bill.outstandingBalancePaise)]);
 
