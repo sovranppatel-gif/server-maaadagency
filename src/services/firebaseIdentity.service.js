@@ -7,13 +7,21 @@ export function firebaseUidForUser(userId) {
 
 export async function createFirebaseCustomToken(userDoc) {
   const status = getFirebaseStatus();
-  const auth = getFirebaseAuth();
-  if (!status.configured || !auth) {
+  if (!status.adminConfigured || !status.chatEnabled) {
     return {
       configured: false,
       firebaseToken: null,
       uid: firebaseUidForUser(userDoc._id || userDoc.id),
-      reason: status.reason || "Firebase Admin SDK is not configured",
+      reason: status.reason || "Firebase chat integration is not enabled",
+    };
+  }
+  const auth = await getFirebaseAuth();
+  if (!auth) {
+    return {
+      configured: false,
+      firebaseToken: null,
+      uid: firebaseUidForUser(userDoc._id || userDoc.id),
+      reason: getFirebaseStatus().reason || "Firebase authentication is unavailable",
     };
   }
 
@@ -60,7 +68,7 @@ export async function createFirebaseCustomToken(userDoc) {
 }
 
 export async function revokeFirebaseTokens(userId) {
-  const auth = getFirebaseAuth();
+  const auth = await getFirebaseAuth();
   if (!auth || !userId) return { revoked: false, reason: "Firebase Admin SDK not active" };
 
   const uid = firebaseUidForUser(userId);

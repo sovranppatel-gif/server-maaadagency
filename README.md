@@ -47,6 +47,13 @@ runtime when changing the project-level Node.js version in Vercel. The Firebase
 Admin authentication dependency chain uses `jwks-rsa` with ESM `jose`, requiring
 Node.js 22.12 or newer for CommonJS `require()` interoperability.
 
+Firebase is optional. Leave its credentials blank and the Firebase feature flags
+false when Firebase is not configured; the Admin SDK is loaded only when valid
+credentials and the relevant feature flag are both present. Set
+`FIREBASE_FCM_ENABLED=true` and `FCM_NOTIFICATIONS_ENABLED=true` for push
+notifications, or `FIREBASE_CHAT_ENABLED=true` for Firebase Auth/Firestore chat
+integration.
+
 Add these environment variables in the Vercel project for Preview and staging.
 Use distinct values in each environment:
 

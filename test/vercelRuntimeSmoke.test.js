@@ -2,7 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import mongoose from "mongoose";
-import { getFirebaseAuth, getFirebaseStatus } from "../src/config/firebase.js";
+import {
+  getFirebaseAuth,
+  getFirebaseMessaging,
+  getFirebaseStatus,
+  getFirestoreDb,
+} from "../src/config/firebase.js";
 import { createFirebaseCustomToken } from "../src/services/firebaseIdentity.service.js";
 import handler from "../api/index.js";
 
@@ -30,8 +35,11 @@ test("Vercel Node runtime loads backend and serves health without touching the d
 });
 
 test("Firebase Admin authentication module loads and reports disabled config without credentials", async () => {
-  assert.equal(getFirebaseAuth(), null);
+  assert.equal(await getFirebaseAuth(), null);
+  assert.equal(await getFirebaseMessaging(), null);
+  assert.equal(await getFirestoreDb(), null);
   assert.equal(getFirebaseStatus().adminConfigured, false);
+  assert.equal(getFirebaseStatus().initialized, false);
 
   const result = await createFirebaseCustomToken({
     _id: "runtime-smoke-user",
@@ -40,4 +48,9 @@ test("Firebase Admin authentication module loads and reports disabled config wit
   });
   assert.equal(result.configured, false);
   assert.equal(result.firebaseToken, null);
+});
+
+test("Firebase Admin authentication SDK remains loadable on the pinned Node runtime", async () => {
+  const { getAuth } = await import("firebase-admin/auth");
+  assert.equal(typeof getAuth, "function");
 });

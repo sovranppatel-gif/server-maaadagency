@@ -455,5 +455,8 @@ export const resetEmployeePasswordWithOtp = asyncHandler(async (req, res) => {
 /** POST /api/auth/firebase-token — Mints scoped Firebase Custom Token for authenticated CRM user. */
 export const mintFirebaseToken = asyncHandler(async (req, res) => {
   const result = await createFirebaseCustomToken(req.user);
+  if (!result.configured) {
+    throw new ApiError(503, "Firebase authentication is unavailable");
+  }
   return sendSuccess(res, result);
 });

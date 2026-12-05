@@ -5,6 +5,25 @@ const required = (name, fallback = null) => {
   throw new Error(`Missing required environment variable: ${name}`);
 };
 
+const isRealFirebaseSecret = (value) => {
+  const trimmed = String(value || "").trim();
+  return Boolean(trimmed) && ![/^YOUR_/i, /ROTATED_PRIVATE_KEY/i, /CHANGE_ME/i, /^placeholder$/i]
+    .some((pattern) => pattern.test(trimmed));
+};
+const firebaseProjectId = process.env.FIREBASE_PROJECT_ID || "";
+const firebaseClientEmail = process.env.FIREBASE_CLIENT_EMAIL || "";
+const firebasePrivateKey = (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n");
+const firebaseServiceAccountConfigured =
+  isRealFirebaseSecret(firebaseProjectId) &&
+  isRealFirebaseSecret(firebaseClientEmail) &&
+  isRealFirebaseSecret(firebasePrivateKey) &&
+  firebasePrivateKey.includes("BEGIN PRIVATE KEY");
+const isEnabled = (value) => String(value ?? "false").toLowerCase() === "true";
+const firebaseFcmEnabled = firebaseServiceAccountConfigured &&
+  isEnabled(process.env.FIREBASE_FCM_ENABLED ?? process.env.FCM_NOTIFICATIONS_ENABLED);
+const fcmNotificationsEnabled = firebaseServiceAccountConfigured &&
+  isEnabled(process.env.FCM_NOTIFICATIONS_ENABLED ?? process.env.FIREBASE_FCM_ENABLED);
+
 const isProduction = process.env.NODE_ENV === "production";
 const jwtAccessSecret = required(
   "JWT_ACCESS_SECRET",
@@ -60,13 +79,14 @@ export const env = {
   aiContextMessages: Math.max(1, Number(process.env.AI_CONTEXT_MESSAGES) || 10),
   aiTimeoutMs: Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 8000),
 
-  // Firebase Admin SDK (configuration-disabled by default when credentials are missing/placeholder).
-  firebaseProjectId: process.env.FIREBASE_PROJECT_ID || "",
-  firebaseClientEmail: process.env.FIREBASE_CLIENT_EMAIL || "",
-  firebasePrivateKey: (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n"),
-  firebaseFcmEnabled: String(process.env.FIREBASE_FCM_ENABLED || process.env.FCM_NOTIFICATIONS_ENABLED || "false").toLowerCase() === "true",
-  fcmNotificationsEnabled: String(process.env.FCM_NOTIFICATIONS_ENABLED || process.env.FIREBASE_FCM_ENABLED || "false").toLowerCase() === "true",
-  firebaseChatEnabled: String(process.env.FIREBASE_CHAT_ENABLED || "false").toLowerCase() === "true",
+  // Firebase stays disabled unless a real service account and feature flag are both present.
+  firebaseProjectId,
+  firebaseClientEmail,
+  firebasePrivateKey,
+  firebaseServiceAccountConfigured,
+  firebaseFcmEnabled,
+  fcmNotificationsEnabled,
+  firebaseChatEnabled: firebaseServiceAccountConfigured && isEnabled(process.env.FIREBASE_CHAT_ENABLED),
 
   // Email delivery — Nodemailer SMTP only (configuration-disabled until SMTP credentials are set).
   emailProvider: (process.env.EMAIL_PROVIDER || "smtp").toLowerCase().trim(),

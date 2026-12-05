@@ -53,8 +53,8 @@ async function resolveParticipantSummaries({ employeeIds = [], explicitUserIds =
 }
 
 async function mirrorConversationToFirestore(conversation) {
+  const db = await getFirestoreDb();
   const status = getFirebaseStatus();
-  const db = getFirestoreDb();
   if (!status.configured || !db || !conversation) return;
   try {
     await db
@@ -82,8 +82,8 @@ async function mirrorConversationToFirestore(conversation) {
 }
 
 async function mirrorMessageToFirestore(conversation, message) {
+  const db = await getFirestoreDb();
   const status = getFirebaseStatus();
-  const db = getFirestoreDb();
   if (!status.configured || !db || !conversation || !message) return;
   try {
     await db

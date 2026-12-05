@@ -46,8 +46,8 @@ export async function sendPushToUsers({
       return { sent: 0, skipped: true, reason: "FCM notifications disabled" };
     }
 
+    const messaging = await getFirebaseMessaging();
     const fbStatus = getFirebaseStatus();
-    const messaging = getFirebaseMessaging();
     if (!fbStatus.configured || !messaging) {
       return { sent: 0, skipped: true, reason: fbStatus.reason || "Firebase Admin not configured" };
     }
