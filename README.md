@@ -13,7 +13,7 @@ CLIENT → WhatsApp → Cloud API webhook → intake bot → Lead
 
 | Concern        | Choice                                          |
 | -------------- | ----------------------------------------------- |
-| Runtime        | Node.js 20+ (ES modules, native `fetch`)        |
+| Runtime        | Node.js 22.x (ES modules, native `fetch`)       |
 | Framework      | Express 5                                       |
 | Database       | MongoDB + Mongoose 8                            |
 | Auth           | JWT access + refresh tokens, bcrypt, RBAC       |
@@ -42,6 +42,10 @@ database.
 Create a separate Vercel project for this folder and set its **Root Directory**
 to `server`. Vercel uses the root `server.js` entrypoint; the local
 long-running process in `src/server.js` remains available for development.
+The `engines.node` setting pins Vercel Functions to Node.js 22.x; keep this
+runtime when changing the project-level Node.js version in Vercel. The Firebase
+Admin authentication dependency chain uses `jwks-rsa` with ESM `jose`, requiring
+Node.js 22.12 or newer for CommonJS `require()` interoperability.
 
 Add these environment variables in the Vercel project for Preview and staging.
 Use distinct values in each environment:
